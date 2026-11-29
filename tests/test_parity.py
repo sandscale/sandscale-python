@@ -16,6 +16,7 @@ from sandscale import (
     DefaultRetention,
     EntitlementError,
     LifecycleRule,
+    LimitExceededError,
     NoncurrentVersionExpiration,
     NotFoundError,
     PermissionDeniedError,
@@ -141,6 +142,25 @@ def test_templates(api: MockServer, c: Sandscale) -> None:
     assert (st.status, st.progress_percent) == ("building", 50)
 
 
+def test_builtin_templates_and_sandbox_template(api: MockServer, c: Sandscale) -> None:
+    api.json(
+        "GET",
+        "/api/v1/sandbox/templates",
+        200,
+        {"data": [], "has_more": False, "builtin": [
+            {"id": "builtin:base", "name": "base", "description": "Python and Node", "startable": True},
+            {"id": "builtin:go", "name": "go", "image": "sandscale-go@sha256:1", "description": "Go", "startable": False, "reason": "not here"},
+        ]},
+    )
+    api.json("GET", "/api/v1/sandbox/instances/{}", 200, {"id": "sb-1", "status": "running", "template": "builtin:go", "image": "sandscale-go@sha256:1"})
+    got = c.templates.list().data
+    assert [(t.id, t.builtin, t.startable, t.status) for t in got] == [
+        ("builtin:base", True, True, "ready"), ("builtin:go", True, False, "unavailable")]
+    assert (got[1].image, got[1].reason, got[1].description) == ("sandscale-go@sha256:1", "not here", "Go")
+    sb = c.sandboxes.get("sb-1")
+    assert (sb.template, sb.image) == ("builtin:go", "sandscale-go@sha256:1")
+
+
 def test_policy(api: MockServer, c: Sandscale) -> None:
     pol = {"max_concurrent": 5, "max_exec_time_sec": 60, "max_mem_mb": 1024, "max_cpu": 2, "max_disk_mb": None,
            "egress_allowlist": ["pypi.org"], "allowed_providers": [], "egress_presets": ["npm"], "hibernation": "default"}
@@ -158,8 +178,15 @@ def test_policy(api: MockServer, c: Sandscale) -> None:
 # --- webhooks --------------------------------------------------------------------------------
 
 
+NOW = 1_800_000_000.0
+
+
+def v1(body: bytes, secret: str, t: int = int(NOW)) -> str:
+    return "v1=" + hmac.new(secret.encode(), str(t).encode() + b"." + body, hashlib.sha256).hexdigest()
+
+
 def sign(body: bytes, secret: str) -> str:
-    return "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+    return f"t={int(NOW)},{v1(body, secret)}"
 
 
 def test_webhooks_and_secret_is_hidden(api: MockServer, c: Sandscale) -> None:
@@ -179,28 +206,69 @@ def test_webhooks_and_secret_is_hidden(api: MockServer, c: Sandscale) -> None:
 
 
 def test_verify_webhook_signature() -> None:
-    body = b'{"id":"d1","type":"run.completed"}'
+    body = b'{"id":"d1","type":"sandbox.created"}'
     good = sign(body, "s3cret")
-    assert verify_webhook_signature(good, body, "s3cret")
-    assert verify_webhook_signature(good, body.decode(), "s3cret")
-    assert not verify_webhook_signature(good, body + b" ", "s3cret")  # tampered body
-    assert not verify_webhook_signature(good, body, "other")  # wrong secret
-    assert not verify_webhook_signature(good.replace("sha256=", "sha1="), body, "s3cret")  # malformed
-    assert not verify_webhook_signature("sha256=zz", body, "s3cret")
-    assert not verify_webhook_signature("", body, "s3cret")
-    assert not verify_webhook_signature(None, body, "s3cret")
-    assert not verify_webhook_signature(good, body, "")
+    assert verify_webhook_signature(good, body, "s3cret", now=NOW)
+    assert verify_webhook_signature(good, body.decode(), "s3cret", now=NOW)
+    # during a rotation's overlap the header carries a second v1; either secret verifies
+    both = f"t={int(NOW)},{v1(body, 'new')},{v1(body, 'old')}"
+    assert verify_webhook_signature(both, body, "old", now=NOW) and verify_webhook_signature(both, body, "new", now=NOW)
+    assert not verify_webhook_signature(good, body + b" ", "s3cret", now=NOW)  # tampered body
+    assert not verify_webhook_signature(good, body, "other", now=NOW)  # wrong secret
+    assert not verify_webhook_signature(good, body, "s3cret", now=NOW + 301)  # stale
+    assert not verify_webhook_signature(good, body, "s3cret", now=NOW - 301)  # from the future
+    assert not verify_webhook_signature(f"t={int(NOW) - 1000},{v1(body, 's3cret')}", body, "s3cret", now=NOW)  # replayed timestamp
+    assert not verify_webhook_signature("sha256=abcd", body, "s3cret", now=NOW)  # the old format
+    assert not verify_webhook_signature(f"t={int(NOW)},v1=zz", body, "s3cret", now=NOW)
+    assert not verify_webhook_signature(v1(body, "s3cret"), body, "s3cret", now=NOW)  # no timestamp
+    assert not verify_webhook_signature("", body, "s3cret", now=NOW)
+    assert not verify_webhook_signature(None, body, "s3cret", now=NOW)
+    assert not verify_webhook_signature(good, body, "", now=NOW)
+
+
+def test_rotate_test_deliveries_redeliver_and_event_types(api: MockServer, c: Sandscale) -> None:
+    wh = {"id": "w1", "url": "https://h.test/x", "events": ["sandbox.created"], "active": True}
+    d = {"id": "d1", "webhook_id": "w1", "event_id": "e1", "event_type": "sandbox.created", "status": "delivered", "attempts": 1, "max_attempts": 8, "response_status": 200}
+    api.json("GET", "/api/v1/sandbox/webhooks/{}", 200, {**wh, "secret_version": 1, "lease_lead_seconds": 900})
+    api.json("POST", "/api/v1/sandbox/webhooks/{}/rotate-secret", 200, {**wh, "secret_version": 2, "secret": "whsec_two", "secret_shown_once": True})
+    api.json("POST", "/api/v1/sandbox/webhooks/{}/test", 202, {**d, "status": "pending"})
+    api.json("GET", "/api/v1/sandbox/webhooks/{}/deliveries", 200, {"deliveries": [d], "next_before": "2026-11-18T00:00:00Z"})
+    api.json("POST", "/api/v1/sandbox/webhooks/{}/deliveries/{}/redeliver", 202, {**d, "id": "d2", "redelivery_of": "d1", "status": "pending"})
+    api.json("GET", "/api/v1/sandbox/webhooks/event-types", 200, {"event_types": [{"type": "sandbox.created"}]})
+    got = c.webhooks.get("w1")
+    assert got.secret_version == 1 and got.lease_lead_seconds == 900
+    rotated = c.webhooks.rotate_secret("w1", overlap_seconds=60)
+    assert last(api).json() == {"overlap_seconds": 60}
+    assert rotated.secret == "whsec_two" and "whsec_two" not in repr(rotated) and rotated.secret_version == 2
+    assert c.webhooks.test("w1").status == "pending"
+    items, nxt = c.webhooks.list_deliveries("w1", limit=5)
+    assert items[0].event_type == "sandbox.created" and items[0].response_status == 200 and nxt == "2026-11-18T00:00:00Z"
+    assert c.webhooks.redeliver("w1", "d1").redelivery_of == "d1"
+    assert len(c.webhooks.event_types()) == 1
 
 
 def test_verify_is_on_the_service(c: Sandscale) -> None:
     body = b"{}"
-    assert c.webhooks.verify(sign(body, "k"), body, "k")
+    assert c.webhooks.verify(sign(body, "k"), body, "k", now=NOW)
 
 
 # --- traces ----------------------------------------------------------------------------------
 
 
 TID = "4bf92f3577b34da6a3ce929d0e0e4736"
+
+
+def test_sandbox_activity(api: MockServer, c: Sandscale) -> None:
+    api.json(
+        "GET",
+        "/api/v1/sandbox/activity",
+        200,
+        {"from": "2025-11-24", "to": "2026-11-23", "total": 5, "days": [{"date": "2026-11-20", "count": 2}, {"date": "2026-11-23", "count": 3}]},
+    )
+    a = c.sandboxes.activity(days=30)
+    assert last(api).query["days"] == "30"
+    assert (a.from_, a.to, a.total) == ("2025-11-24", "2026-11-23", 5)
+    assert [(d.date, d.count) for d in a.days] == [("2026-11-20", 2), ("2026-11-23", 3)]
 
 
 def test_traces(api: MockServer, c: Sandscale) -> None:
@@ -411,18 +479,22 @@ def test_agent_cloud_tasks(api: MockServer, c: Sandscale) -> None:
 
 
 def test_billing_usage_regions(api: MockServer, c: Sandscale) -> None:
-    offer = {"plan": "pro", "name": "Pro", "monthly_minor": 2500, "included_vcpu_hours": 750, "overage_allowed": True, "features": ["workspaces"]}
+    offer = {"plan": "pro", "name": "Pro", "monthly_minor": 2500, "included_vcpu_hours": 1500, "overage_allowed": True, "features": ["workspaces"]}
     state = {"plan": "pro", "interval": "month", "paid_seats": 1, "overage_enabled": False, "cancel_at_period_end": False, "pending_plan": "free"}
-    api.json("GET", "/api/v1/orgs/{}/sandscale/billing", 200, {"state": state, "offer": offer, "balance": {"month": "2026-11", "used_vcpu_hours": "1.5"}, "plans": [offer]})
+    api.json("GET", "/api/v1/orgs/{}/sandscale/billing", 200, {"state": state, "offer": offer, "balance": {"month": "2026-11", "resets_at": "2026-12-18T09:30:00Z", "period_start": "2026-11-18T09:30:00Z", "period_end": "2026-12-18T09:30:00Z", "period_kind": "billing_period", "allowance_prorated": True, "used_vcpu_hours": "1.5"}, "plans": [offer]})
     api.json("POST", "/api/v1/orgs/{}/sandscale/billing/plan", 200, {"state": {**state, "plan": "team"}, "offer": offer})
     api.json("PUT", "/api/v1/orgs/{}/sandscale/billing/overage", 200, {"state": {**state, "overage_enabled": True}, "offer": offer})
     api.json("DELETE", "/api/v1/orgs/{}/sandscale/billing/plan/pending", 200, {"state": {**state, "pending_plan": None}})
     api.json("POST", "/api/v1/orgs/{}/sandscale/billing/checkout", 201, {"id": "cs", "url": "https://pay.test/cs", "plan": "pro", "interval": "month", "seats": 1})
-    api.json("GET", "/api/v1/sandscale/usage", 200, {"month": "2026-11", "vcpu_seconds_used": 10, "vcpu_seconds_left": 90, "running_boxes": 2, "running_by_region": {"us1": 2}})
+    api.json("GET", "/api/v1/sandscale/usage", 200, {"month": "2026-11", "vcpu_seconds_used": 10, "vcpu_seconds_left": 90, "running_boxes": 2, "running_by_region": {"us1": 2}, "code_mode": {"runs": 7, "vcpu_seconds": 12}})
     api.json("GET", "/api/v1/regions", 200, {"regions": [{"id": "us1", "status": "live", "api_url": "https://api.us.sandscale.dev"}]})
     b = c.account.billing()
     assert last(api).path == f"/api/v1/orgs/{ORG}/sandscale/billing"
     assert (b.state.plan, b.state.pending_plan, b.offer.monthly_minor, b.balance.used_vcpu_hours, len(b.plans)) == ("pro", "free", 2500, "1.5", 1)
+    assert (b.balance.month, b.balance.period_kind, b.balance.allowance_prorated) == ("2026-11", "billing_period", True)
+    assert b.balance.period_start is not None and (b.balance.period_start.month, b.balance.period_start.day) == (11, 18)
+    assert b.balance.period_end is not None and (b.balance.period_end.month, b.balance.period_end.day) == (12, 18)
+    assert b.balance.resets_at == b.balance.period_end
     assert c.account.change_plan(plan="team", interval="month", seats=3).plan == "team"
     assert last(api).json() == {"plan": "team", "interval": "month", "seats": 3}
     assert c.account.set_overage(True).overage_enabled is True and last(api).json() == {"enabled": True}
@@ -431,6 +503,7 @@ def test_billing_usage_regions(api: MockServer, c: Sandscale) -> None:
     assert co.url == "https://pay.test/cs" and last(api).json() == {"plan": "pro", "interval": "month"}
     u = c.account.usage()
     assert (u.vcpu_seconds_used, u.running_by_region) == (10, {"us1": 2})
+    assert u.code_mode is not None and (u.code_mode.runs, u.code_mode.vcpu_seconds) == (7, 12)
     assert c.account.regions()[0].id == "us1"
 
 
@@ -481,6 +554,39 @@ def test_not_in_plan_is_entitlement(api: MockServer, c: Sandscale, code: str) ->
     with pytest.raises(EntitlementError) as e:
         c.sandboxes.create()
     assert e.value.code == code
+
+
+def test_feature_not_in_plan_carries_the_plan_the_server_named(api: MockServer, c: Sandscale) -> None:
+    api.json(
+        "POST",
+        "/api/v1/sandbox/instances",
+        403,
+        {"error": {"code": "feature_not_in_plan", "message": "Workspaces are on the Pro plan.", "feature": "sandscale.workspaces", "feature_title": "Workspaces", "gives": "Long-lived environments.", "plan": "pro", "plan_name": "Pro"}},
+    )
+    with pytest.raises(EntitlementError) as e:
+        c.sandboxes.create()
+    r = e.value.plan_refusal
+    assert (r.feature, r.feature_title, r.gives, r.plan, r.plan_name) == ("sandscale.workspaces", "Workspaces", "Long-lived environments.", "pro", "Pro")
+    # Build Hosts carries the same fields in details.
+    from sandscale.errors import parse_error
+
+    body = '{"error": {"code": "feature_not_in_plan", "message": "m", "details": {"field": "backend", "feature": "sandscale.byoc", "plan": "enterprise", "plan_name": "Enterprise"}}}'
+    err = parse_error(403, "Forbidden", body, {})
+    assert isinstance(err, EntitlementError) and err.plan_refusal.plan == "enterprise" and err.plan_refusal.feature == "sandscale.byoc"
+    # An answer that names nothing leaves it empty.
+    api.json("POST", "/api/v1/sandbox/instances", 403, error_body("network_not_in_plan", "upgrade"))
+    with pytest.raises(EntitlementError) as e2:
+        c.sandboxes.create()
+    assert e2.value.plan_refusal.plan is None
+
+
+def test_402_limit_codes_expose_plan_limit_and_value(api: MockServer, c: Sandscale) -> None:
+    from sandscale.errors import parse_error, LimitExceededError
+
+    body = '{"error": {"code": "lease_vcpu_limit", "message": "m", "details": {"plan": "free", "max_vcpus": 2, "vcpus": 4}}}'
+    err = parse_error(402, "Payment Required", body, {})
+    assert isinstance(err, LimitExceededError)
+    assert err.limit_info.plan == "free" and err.limit_info.max == 2
 
 
 def test_entitlement_unavailable_is_retryable_unavailable(api: MockServer, c: Sandscale) -> None:
@@ -537,4 +643,64 @@ def test_keep_awake_raises_waking_after_its_retries(api: MockServer, c: Sandscal
 def test_prepare_never_raises_for_a_waking_sandbox(api: MockServer, c: Sandscale) -> None:
     api.json("POST", "/api/v1/sandbox/instances/{}/prepare", 503, error_body("sandbox_waking", "resuming"))
     c.sandboxes.prepare("sb")
+    assert len(api.requests) == 1
+
+
+def test_usage_fair_use_fields_and_identity(api: MockServer, c: Sandscale) -> None:
+    api.json(
+        "GET",
+        "/api/v1/sandscale/usage",
+        200,
+        {
+            "month": "2026-11", "vcpu_seconds_used": 10, "vcpu_seconds_left": 90, "running_boxes": 0, "running_by_region": {},
+            "limits": {"plan": "free", "max_boxes": 2, "vcpu_seconds": 540000, "gpus": False, "fair_use": True, "daily_vcpu_seconds": 54000, "ramp_days": 7, "ramp_max_boxes": 1, "ramp_daily_vcpu_seconds": 18000, "trust_github_min_age_days": 90},
+            "daily": {"window_seconds": 86400, "used_vcpu_seconds": 54000, "limit_vcpu_seconds": 54000, "left_vcpu_seconds": 0, "at_cap": True, "retry_at": "2026-11-19T10:01:00Z"},
+            "period": {"starts_at": "2026-10-31T12:00:00Z", "resets_at": "2026-11-30T12:00:00Z", "used_vcpu_seconds": 10, "limit_vcpu_seconds": 540000, "left_vcpu_seconds": 539990},
+            "ramp": {"active": True, "ends_at": "2026-11-25T00:00:00Z", "max_boxes": 1, "daily_vcpu_seconds": 18000, "trust_signals": [], "lift_with": ["github_account", "card", "operator_approval"]},
+            "free": {"claim": "held"},
+        },
+    )
+    api.json("GET", "/api/v1/sandscale/identity", 200, {"github_linked": True, "github_account_old_enough": False, "card_verified": False, "card_refusal": "account_exists"})
+    api.json("POST", "/api/v1/sandscale/identity/github/start", 200, {"authorize_url": "https://github.com/login/oauth/authorize?x=1", "state": "s1", "expires_at": "2026-11-18T00:10:00Z"})
+    api.json("POST", "/api/v1/sandscale/identity/github/complete", 200, {"github_linked": True, "github_account_old_enough": True, "card_verified": False, "card_refusal": ""})
+    u = c.account.usage()
+    assert u.limits is not None and (u.limits.fair_use, u.limits.daily_vcpu_seconds, u.limits.ramp_max_boxes) == (True, 54000, 1)
+    assert u.daily is not None and (u.daily.at_cap, u.daily.left_vcpu_seconds) == (True, 0) and u.daily.retry_at is not None
+    assert u.period is not None and u.period.left_vcpu_seconds == 539990 and u.period.resets_at is not None
+    assert u.ramp is not None and u.ramp.active and u.ramp.lift_with == ["github_account", "card", "operator_approval"]
+    assert u.free_claim == "held"
+    i = c.account.identity()
+    assert (i.github_linked, i.github_account_old_enough, i.card_refusal) == (True, False, "account_exists")
+    assert c.account.github_start().state == "s1"
+    done = c.account.github_complete("code", "s1")
+    assert done.github_account_old_enough and last(api).json() == {"code": "code", "state": "s1"} and done.card_refusal is None
+
+
+def test_plan_offer_lease_and_vault_fields(api: MockServer, c: Sandscale) -> None:
+    offer = {"plan": "free", "name": "Free", "max_lease_hours": 1, "max_concurrent_leases": 1, "max_vcpu_per_lease": 2, "lease_network": "registry", "max_lab_hosts": -1, "lab_hosts_per_seat": True, "max_vault_stores": 1, "max_vault_secrets": -1}
+    api.json("GET", "/api/v1/orgs/{}/sandscale/billing", 200, {"state": {"plan": "free"}, "offer": offer, "balance": {}, "plans": [offer]})
+    o = c.account.billing().offer
+    assert (o.max_lease_hours, o.max_concurrent_leases, o.max_vcpu_per_lease, o.lease_network) == (1, 1, 2, "registry")
+    assert (o.max_lab_hosts, o.lab_hosts_per_seat, o.max_vault_stores, o.max_vault_secrets) == (-1, True, 1, -1)
+
+
+@pytest.mark.parametrize(
+    "code,details",
+    [
+        ("lease_duration_limit", {"field": "duration_seconds", "max_seconds": 3600, "plan": "free", "max_lease_hours": 1}),
+        ("lease_vcpu_limit", {"plan": "free", "max_vcpus": 2, "vcpus": 4}),
+        ("lease_concurrent_limit", {"plan": "free", "max_concurrent_leases": 1, "open_leases": 1}),
+        ("lab_host_limit", {"plan": "free", "max_lab_hosts": 1, "lab_hosts": 1}),
+        ("vault_secret_limit", None),
+        ("vault_store_limit", None),
+    ],
+)
+def test_lease_and_vault_limits_are_limit_errors(api: MockServer, c: Sandscale, code: str, details: Any) -> None:
+    api.json("POST", "/api/v1/sandbox/instances", 402, error_body(code, "Upgrade the plan", **({"details": details} if details else {})))
+    with pytest.raises(LimitExceededError) as e:
+        c.sandboxes.create()
+    assert not isinstance(e.value, EntitlementError) and e.value.code == code and e.value.status == 402
+    assert not getattr(e.value, "retryable", False)
+    if details:
+        assert e.value.details == details
     assert len(api.requests) == 1

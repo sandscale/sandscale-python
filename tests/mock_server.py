@@ -43,6 +43,13 @@ class Reply:
         self._h.end_headers()
         self._h.wfile.write(data)
 
+    def raw(self, status: int, data: bytes) -> None:
+        self._h.send_response(status)
+        self._h.send_header("Content-Type", "application/octet-stream")
+        self._h.send_header("Content-Length", str(len(data)))
+        self._h.end_headers()
+        self._h.wfile.write(data)
+
     def sse(self, events: list[tuple[str, Any]], end: bool = True) -> None:
         self._h.send_response(200)
         self._h.send_header("Content-Type", "text/event-stream")
@@ -71,7 +78,7 @@ class MockServer:
 
             def _handle(self) -> None:
                 length = int(self.headers.get("Content-Length") or 0)
-                body = self.rfile.read(length).decode() if length else ""
+                body = self.rfile.read(length).decode("utf-8" if "json" in (self.headers.get("Content-Type") or "") else "latin-1") if length else ""
                 url = urlsplit(self.path)
                 method = self.command
                 found = next((r for r in mock._routes if r[0] == method and r[2].fullmatch(url.path)), None)

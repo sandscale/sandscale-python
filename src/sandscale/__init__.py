@@ -21,18 +21,45 @@ from typing import Any, Mapping, Optional
 import httpx
 
 from ._account import Account
+from ._api import Api, ApiArgumentError, ApiFunction, ApiNamespace
+from ._code import (
+    ApiErrorInfo,
+    CodePolicy,
+    CodePolicyService,
+    ConsoleLine,
+    PendingApproval,
+    SearchResult,
+    Task,
+    TaskError,
+    TaskFailedError,
+    Tasks,
+    TaskTimeoutError,
+    execute as _execute,
+    search as _search,
+)
+from ._call import call as _call, operations
+from ._capabilities import Capabilities, capabilities as _capabilities
+from ._builtin import BUILTIN_TEMPLATES
 from ._admin import Policy, Snapshots, Templates, Traces, Webhooks, verify_webhook_signature
 from ._compute import AgentCloud, LabHosts
 from ._objects import Objects
-from ._services import BuildHosts, Sandboxes, Workspaces
+from ._services import BuildHosts, Caches, ProcessInfo, ProcessLogs, ProcessStart, Sandboxes, Volumes, Workspaces
 from ._transport import DEFAULT_BASE_URL, SANDSCALE_REGION_URLS, TokenSource, Transport
 from ._version import VERSION
 from .errors import (
+    AccountExistsError,
     APIConnectionError,
     AuthenticationError,
     ConfigurationError,
     ConflictError,
     EntitlementError,
+    FairUseLimit,
+    LimitInfo,
+    PlanRefusal,
+    FreeAlreadyClaimedError,
+    FreeDailyLimitError,
+    FreeMonthlyLimitError,
+    FreeNewAccountLimitError,
     InvalidRequestError,
     KillSwitchError,
     LimitExceededError,
@@ -46,6 +73,13 @@ from .errors import (
     ServiceUnavailableError,
 )
 from .admin_models import (
+    CodeModeUsage,
+    DailyUsage,
+    GithubLinkStart,
+    Identity,
+    PeriodUsage,
+    RampUsage,
+    UsageLimits,
     TraceCost,
     NoncurrentVersionExpiration,
     BucketUsage,
@@ -97,10 +131,14 @@ from .admin_models import (
     TraceSummary,
     Usage,
     Webhook,
+    WebhookDelivery,
     WorkspaceApp,
     WorkspaceBackup,
 )
 from .models import (
+    DependencyCache,
+    CacheResult,
+    ActivityDay,
     ConnectInfo,
     FileEntry,
     Lease,
@@ -110,11 +148,15 @@ from .models import (
     Pool,
     RegionPage,
     RunEnd,
+    RunOutput,
     RunResult,
     Sandbox,
+    SandboxActivity,
     Snapshot,
     SSHCertificate,
     VaultEnvRef,
+    Volume,
+    VolumeAttachment,
     Workspace,
     WorkspaceBuild,
 )
@@ -159,6 +201,10 @@ class Sandscale:
             http_client=http_client,
         )
         self.sandboxes = Sandboxes(self.transport)
+        #: Persistent volumes; attach them with ``sandboxes.attach_volume``.
+        self.volumes = Volumes(self.transport)
+        #: Dependency caches; restore and save them with ``sandboxes.restore_cache`` and ``save_cache``.
+        self.caches = Caches(self.transport)
         self.workspaces = Workspaces(self.transport)
         self.build_hosts = BuildHosts(self.transport, self.workspaces)
         self.snapshots = Snapshots(self.transport)
@@ -170,6 +216,76 @@ class Sandscale:
         self.lab_hosts = LabHosts(self.transport)
         self.agent_cloud = AgentCloud(self.transport)
         self.account = Account(self.transport)
+        #: Code mode tasks (``execute`` starts one).
+        self.tasks = Tasks(self.transport)
+        #: What a code mode script must ask a person about first.
+        self.code_policy = CodePolicyService(self.transport)
+        self._api: Optional[Api] = None
+
+    @property
+    def api(self) -> Api:
+        """The typed Sandscale API, ``api.<namespace>.<function>(**args)``: every operation a code mode
+        script can call, called directly from Python as this client."""
+        if self._api is None:
+            self._api = Api(self.transport)
+        return self._api
+
+    def execute(
+        self,
+        code: str,
+        *,
+        wait_seconds: float = 30,
+        poll_interval: float = 1.0,
+        timeout: Optional[float] = None,
+        wait_for_approval: bool = False,
+        raise_on_failure: bool = True,
+        idempotency_key: Optional[str] = None,
+    ) -> Task:
+        """Runs a TypeScript or JavaScript script on the server against your typed API (code mode) and
+        returns its task once it succeeded or failed.
+
+        The script sees ``sandscale.<namespace>.<fn>(args)`` and ``vault.ref(...)``, may ``await`` and
+        ``return``; its return value is ``task.result``. The server answers within ``wait_seconds``
+        (at most 30) or the SDK reads the task again until it ends. A task that waits on a person's
+        approval is returned in state ``awaiting_approval`` unless ``wait_for_approval``. A failed
+        task raises :class:`TaskFailedError` (``raise_on_failure=False`` returns it instead);
+        ``timeout`` (seconds, default none) raises :class:`TaskTimeoutError` with the task still
+        running on the server."""
+        return _execute(
+            self.transport,
+            self.tasks,
+            code,
+            wait_seconds=wait_seconds,
+            poll_interval=poll_interval,
+            timeout=timeout,
+            wait_for_approval=wait_for_approval,
+            raise_on_failure=raise_on_failure,
+            idempotency_key=idempotency_key,
+        )
+
+    def search(self, code: str) -> SearchResult:
+        """Runs a script against the typed API as data (``api.namespaces[ns].functions[fn]``,
+        ``api.find("words", limit)``) and returns what it returned. A script failure raises
+        :class:`InvalidRequestError` (422) with ``details`` ``{line, column}``."""
+        return _search(self.transport, code)
+
+    def call(
+        self,
+        operation: str,
+        args: Optional[Mapping[str, Any]] = None,
+        *,
+        region: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
+    ) -> Any:
+        """Runs any operation of the Sandscale API by its catalogue name (``operations()`` lists them with their
+        arguments), for what the typed methods do not cover. The server decides everything else."""
+        return _call(self.transport, operation, args, region=region, idempotency_key=idempotency_key)
+
+    def capabilities(self, *, region: Optional[str] = None) -> Capabilities:
+        """What this account can do here now: the plan, its limits (vCPU, memory, concurrent boxes, time to
+        live, network modes), the templates that start and what is in them, the regions and the vCPU-hour
+        balance with the time it resets. The server decides every figure."""
+        return _capabilities(self.transport, region)
 
     def close(self) -> None:
         self.transport.close()
@@ -182,8 +298,46 @@ class Sandscale:
 
 
 __all__ = [
+    "Api",
+    "ApiArgumentError",
+    "ApiErrorInfo",
+    "ApiFunction",
+    "ApiNamespace",
+    "CodePolicy",
+    "CodePolicyService",
+    "ConsoleLine",
+    "PendingApproval",
+    "SearchResult",
+    "Task",
+    "TaskError",
+    "TaskFailedError",
+    "TaskTimeoutError",
+    "Tasks",
+    "operations",
+    "AccountExistsError",
+    "Capabilities",
+    "ProcessInfo",
+    "ProcessLogs",
+    "ProcessStart",
+    "CodeModeUsage",
+    "DailyUsage",
+    "FairUseLimit",
+    "LimitInfo",
+    "PlanRefusal",
+    "FreeAlreadyClaimedError",
+    "FreeDailyLimitError",
+    "FreeMonthlyLimitError",
+    "FreeNewAccountLimitError",
+    "GithubLinkStart",
+    "Identity",
+    "PeriodUsage",
+    "RampUsage",
+    "UsageLimits",
     "Sandscale",
+    "BUILTIN_TEMPLATES",
     "Sandboxes",
+    "Volumes",
+    "Caches",
     "Workspaces",
     "BuildHosts",
     "Transport",
@@ -204,6 +358,8 @@ __all__ = [
     "RateLimitError",
     "RegionError",
     "ServerError",
+    "DependencyCache",
+    "CacheResult",
     "ConnectInfo",
     "FileEntry",
     "Lease",
@@ -213,11 +369,16 @@ __all__ = [
     "Pool",
     "RegionPage",
     "RunEnd",
+    "RunOutput",
     "RunResult",
     "Sandbox",
     "Snapshot",
+    "SandboxActivity",
+    "ActivityDay",
     "SSHCertificate",
     "VaultEnvRef",
+    "Volume",
+    "VolumeAttachment",
     "Workspace",
     "WorkspaceBuild",
     "Account",
@@ -283,6 +444,7 @@ __all__ = [
     "TraceSummary",
     "Usage",
     "Webhook",
+    "WebhookDelivery",
     "WorkspaceApp",
     "WorkspaceBackup",
 ]

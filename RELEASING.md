@@ -9,9 +9,11 @@ tree. Do not commit here directly; changes go through Keystone and are synced on
 
 A release is a `v*` tag on `main`. `.github/workflows/release.yml` checks that the tag equals
 `pyproject.toml` and `_version.py`, runs pytest and mypy, builds the sdist and wheel, then the
-`publish` job uploads them with `pypa/gh-action-pypi-publish` using **PyPI trusted publishing**:
-GitHub's OIDC token is exchanged for a short-lived upload token, so no PyPI token exists in this
-repository. PEP 740 attestations are attached automatically.
+`publish` job uploads them with `pypa/gh-action-pypi-publish`. Today it uses the project's PyPI API
+token, stored only as the secret `PYPI_API_TOKEN` of the GitHub environment `pypi` (never in this
+repository, never printed). When a trusted publisher is registered (below), drop the `password`
+input and turn `attestations` back on: GitHub's OIDC token is then exchanged for a short-lived
+upload token and PEP 740 attestations are attached.
 
 ## One-time owner setup
 

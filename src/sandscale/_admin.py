@@ -6,8 +6,9 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import time
 from datetime import datetime
-from typing import Any, Mapping, Optional, Sequence, Union
+from typing import Any, List, Mapping, Optional, Sequence, Union
 
 from ._services import list_across_regions
 from ._transport import Transport, seg
@@ -23,6 +24,7 @@ from .admin_models import (
     TraceExportTest,
     TraceSummary,
     Webhook,
+    WebhookDelivery,
 )
 from .models import ListResult, RegionPage, Snapshot
 
@@ -99,7 +101,8 @@ class Templates:
         def one(r: Optional[str]) -> tuple[list[Template], RegionPage]:
             raw = self._t.request("GET", "/api/v1/sandbox/templates", region=r)
             page = RegionPage(region=r, has_more=bool(raw.get("has_more")), next_cursor=raw.get("next_cursor"))
-            return [Template.from_raw(x, r) for x in raw.get("data") or []], page
+            builtin = [Template.from_builtin(x, r) for x in raw.get("builtin") or []]
+            return builtin + [Template.from_raw(x, r) for x in raw.get("data") or []], page
 
         return list_across_regions(self._t, region, one)
 
@@ -165,21 +168,50 @@ class Policy:
         return SandboxPolicy.from_raw(raw, self._t.region_of(region))
 
 
-def verify_webhook_signature(signature: Optional[str], body: Union[bytes, str], secret: str) -> bool:
-    """True when ``signature`` (the ``X-Keystone-Signature`` header, ``sha256=<hex>``) is the
-    HMAC-SHA256 of the raw request ``body`` under the webhook's secret. Pass the body exactly as
-    received, before any JSON parsing. The comparison is constant time; a missing or malformed
-    header is False. (Current signing carries no timestamp.)"""
-    if not signature or not secret or not signature.startswith("sha256="):
+def verify_webhook_signature(
+    signature: Optional[str],
+    body: Union[bytes, str],
+    secret: str,
+    *,
+    tolerance_seconds: float = 300.0,
+    now: Optional[float] = None,
+) -> bool:
+    """True when ``signature`` (the ``X-Sandscale-Signature`` header of a delivery,
+    ``t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<body>">``) matches the raw request ``body``
+    under the webhook's ``secret`` and its timestamp is within the tolerance (default 5 minutes).
+    Pass the body exactly as received, before any JSON parsing. During a secret rotation's overlap
+    the header carries two ``v1`` values and either may match, so verify with the secret you hold.
+    The comparison is constant time; a missing, malformed or stale header is False. Also drop a
+    repeated ``X-Sandscale-Event-Id`` to refuse a replay inside the tolerance."""
+    if not signature or not secret:
         return False
-    given = signature[len("sha256=") :].strip().lower()
+    t = ""
+    sigs: list[str] = []
+    for part in signature.split(","):
+        k, sep, v = part.partition("=")
+        if not sep:
+            continue
+        k, v = k.strip(), v.strip().lower()
+        if k == "t":
+            t = v
+        elif k == "v1":
+            sigs.append(v)
+    if not (t.isascii() and t.isdigit() and len(t) <= 15) or not sigs:
+        return False
+    if abs((time.time() if now is None else now) - int(t)) > tolerance_seconds:
+        return False
     data = body.encode() if isinstance(body, str) else body
-    expected = hmac.new(secret.encode(), data, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(given.encode(), expected.encode())
+    expected = hmac.new(secret.encode(), t.encode() + b"." + data, hashlib.sha256).hexdigest()
+    ok = False
+    for given in sigs:
+        if hmac.compare_digest(given.encode(), expected.encode()):
+            ok = True
+    return ok
 
 
 class Webhooks:
-    """Webhook endpoints for sandbox events."""
+    """Signed webhooks for your compute events (sandboxes, workspaces, tasks, leases, approvals,
+    usage and billing)."""
 
     def __init__(self, t: Transport) -> None:
         self._t = t
@@ -195,17 +227,67 @@ class Webhooks:
         self,
         *,
         url: str,
-        events: Optional[Sequence[str]] = None,
-        secret: Optional[str] = None,
+        events: Sequence[str],
+        lease_lead_seconds: Optional[int] = None,
         region: Optional[str] = None,
     ) -> CreatedWebhook:
-        """Registers an endpoint. The signing secret is shown once, on the returned object."""
-        body = _body({"url": url, "events": list(events) if events is not None else None, "secret": secret})
+        """Registers an https endpoint for event types (see :meth:`event_types`). The signing
+        secret is shown once, on the returned object."""
+        body = _body({"url": url, "events": list(events), "lease_lead_seconds": lease_lead_seconds})
         raw = self._t.request("POST", "/api/v1/sandbox/webhooks", region=region, json_body=body)
         return CreatedWebhook.from_raw(raw, self._t.region_of(region))
 
+    def get(self, webhook_id: str, *, region: Optional[str] = None) -> Webhook:
+        raw = self._t.request("GET", f"/api/v1/sandbox/webhooks/{seg(webhook_id)}", region=region)
+        return Webhook.from_raw(raw, self._t.region_of(region))
+
     def delete(self, webhook_id: str, *, region: Optional[str] = None) -> None:
         self._t.request("DELETE", f"/api/v1/sandbox/webhooks/{seg(webhook_id)}", region=region)
+
+    def rotate_secret(
+        self, webhook_id: str, *, overlap_seconds: Optional[int] = None, region: Optional[str] = None
+    ) -> CreatedWebhook:
+        """Replaces the signing secret; the previous one keeps signing for ``overlap_seconds``
+        (default 24 h, at most 7 days, 0 ends it at once). The new secret is shown once."""
+        body = None if overlap_seconds is None else {"overlap_seconds": overlap_seconds}
+        raw = self._t.request(
+            "POST", f"/api/v1/sandbox/webhooks/{seg(webhook_id)}/rotate-secret", region=region, json_body=body
+        )
+        return CreatedWebhook.from_raw(raw, self._t.region_of(region))
+
+    def test(self, webhook_id: str, *, region: Optional[str] = None) -> WebhookDelivery:
+        """Queues one ``webhook.test`` delivery; follow it with :meth:`list_deliveries`."""
+        raw = self._t.request("POST", f"/api/v1/sandbox/webhooks/{seg(webhook_id)}/test", region=region)
+        return WebhookDelivery.from_raw(raw, self._t.region_of(region))
+
+    def list_deliveries(
+        self,
+        webhook_id: str,
+        *,
+        before: Optional[str] = None,
+        limit: Optional[int] = None,
+        region: Optional[str] = None,
+    ) -> tuple[List[WebhookDelivery], Optional[str]]:
+        """The delivery log, newest first, and the ``before`` value of the next page (or None)."""
+        raw = self._t.request(
+            "GET",
+            f"/api/v1/sandbox/webhooks/{seg(webhook_id)}/deliveries",
+            region=region,
+            query={"before": before, "limit": limit},
+        )
+        r = self._t.region_of(region)
+        return [WebhookDelivery.from_raw(d, r) for d in raw.get("deliveries") or []], raw.get("next_before") or None
+
+    def redeliver(self, webhook_id: str, delivery_id: str, *, region: Optional[str] = None) -> WebhookDelivery:
+        """Sends a delivery's event again, signed afresh (at most 10 a minute per endpoint)."""
+        raw = self._t.request(
+            "POST", f"/api/v1/sandbox/webhooks/{seg(webhook_id)}/deliveries/{seg(delivery_id)}/redeliver", region=region
+        )
+        return WebhookDelivery.from_raw(raw, self._t.region_of(region))
+
+    def event_types(self, *, region: Optional[str] = None) -> List[Raw]:
+        raw = self._t.request("GET", "/api/v1/sandbox/webhooks/event-types", region=region)
+        return list(raw.get("event_types") or [])
 
 
 def _iso(value: Union[datetime, str, None]) -> Optional[str]:
@@ -253,7 +335,7 @@ class Traces:
         enabled: Optional[bool] = None,
         region: Optional[str] = None,
     ) -> TraceExport:
-        """Creates or replaces the export. ``headers`` are stored in Keystone Vault and never answered;
+        """Creates or replaces the export. ``headers`` are stored in Sandscale Vault and never answered;
         omit them to keep the stored ones, ``{}`` removes them."""
         body = _body({"protocol": protocol, "endpoint": endpoint, "headers": dict(headers) if headers is not None else None, "enabled": enabled})
         raw = self._t.request("PUT", "/api/v1/sandbox/trace-export", region=region, json_body=body)
