@@ -3,7 +3,7 @@
 
 # Changelog
 
-## 1.0.0 - 2026-11-18
+## 1.0.0 - 2026-11-29
 
 First public release of sandscale under the Apache-2.0 licence: sandboxes (create, run with live
 output, logs, files, pause, resume, snapshot, stop, list), ports, preview links and SSH,

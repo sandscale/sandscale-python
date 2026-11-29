@@ -8,7 +8,7 @@ from datetime import datetime
 from typing import Any, Optional, Sequence, Union
 
 from ._transport import Transport, seg
-from .admin_models import ApiKey, ApiKeyLimits, ApiKeyList, Billing, Checkout, CreatedApiKey, PlanState, RegionInfo, Usage
+from .admin_models import ApiKey, ApiKeyLimits, ApiKeyList, Billing, Checkout, CreatedApiKey, GithubLinkStart, Identity, PlanState, RegionInfo, Usage
 
 Raw = dict[str, Any]
 
@@ -40,7 +40,14 @@ class Account:
         seats: Optional[int] = None,
         region: Optional[str] = None,
     ) -> PlanState:
-        """Changes a live subscription: an upgrade applies now, a downgrade at the period end."""
+        """Changes a live subscription: an upgrade or more seats is charged first and applies only when
+        the payment succeeds, a downgrade or fewer seats at the period end.
+
+        Refused 402 ``payment_declined``, ``payment_authentication_required`` or
+        ``payment_method_required`` (nothing changed; the error body names ``next_step`` and, for
+        authentication, ``hosted_invoice_url``), and 409 ``charge_in_progress``,
+        ``charge_not_applied`` or ``pending_change``.
+        """
         raw = self._t.request(
             "POST",
             f"/api/v1/orgs/{self._org()}/sandscale/billing/plan",
@@ -57,7 +64,7 @@ class Account:
         return PlanState.from_raw(raw.get("state") if isinstance(raw.get("state"), dict) else raw)
 
     def cancel_pending_plan_change(self, *, region: Optional[str] = None) -> PlanState:
-        """Withdraws a waiting downgrade."""
+        """Withdraws a waiting downgrade or seat decrease."""
         raw = self._t.request("DELETE", f"/api/v1/orgs/{self._org()}/sandscale/billing/plan/pending", region=region)
         body: Raw = raw if isinstance(raw, dict) else {}
         state = body.get("state")
@@ -84,6 +91,22 @@ class Account:
     def usage(self, *, region: Optional[str] = None) -> Usage:
         """The month's usage across every region."""
         return Usage.from_raw(self._t.request("GET", "/api/v1/sandscale/usage", region=region))
+
+    def identity(self, *, region: Optional[str] = None) -> Identity:
+        """What your login linked: a GitHub account and a verified card lift the new-account ramp."""
+        return Identity.from_raw(self._t.request("GET", "/api/v1/sandscale/identity", region=region))
+
+    def github_start(self, *, region: Optional[str] = None) -> GithubLinkStart:
+        """Starts linking a GitHub account (a person signed in, not an API key). Send the person to
+        ``authorize_url``; GitHub returns them with a code that :meth:`github_complete` finishes with ``state``.
+        A GitHub account another Sandscale login holds is refused ``account_exists``."""
+        return GithubLinkStart.from_raw(self._t.request("POST", "/api/v1/sandscale/identity/github/start", region=region))
+
+    def github_complete(self, code: str, state: str, *, region: Optional[str] = None) -> Identity:
+        """Finishes a GitHub link with the code GitHub returned and the ``state`` :meth:`github_start` gave."""
+        return Identity.from_raw(
+            self._t.request("POST", "/api/v1/sandscale/identity/github/complete", json_body={"code": code, "state": state}, region=region)
+        )
 
     def regions(self) -> list[RegionInfo]:
         """The regions the server lists (public)."""

@@ -233,6 +233,29 @@ class Template:
     created_at: Optional[datetime] = None
     region: Optional[str] = None
     raw: Raw = field(default_factory=dict)
+    #: True for a built-in template (``builtin:go``): every organization has it; it is not a row.
+    builtin: bool = False
+    #: For a built-in template: whether it can be started here now, why not, and what it runs.
+    startable: Optional[bool] = None
+    reason: Optional[str] = None
+    description: Optional[str] = None
+
+    @classmethod
+    def from_builtin(cls, raw: Raw, region: Optional[str]) -> "Template":
+        startable = raw.get("startable") is True
+        return cls(
+            id=str(raw.get("id")),
+            name=str(raw.get("name") or ""),
+            version="builtin",
+            status="ready" if startable else "unavailable",
+            image=_s(raw, "image"),
+            region=region,
+            raw=raw,
+            builtin=True,
+            startable=startable,
+            reason=_s(raw, "reason"),
+            description=_s(raw, "description"),
+        )
 
     @classmethod
     def from_raw(cls, raw: Raw, region: Optional[str]) -> "Template":
@@ -308,6 +331,9 @@ class Webhook:
     url: str = ""
     events: list[str] = field(default_factory=list)
     active: bool = True
+    secret_version: int = 1
+    previous_secret_expires_at: Optional[datetime] = None
+    lease_lead_seconds: Optional[int] = None
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
     region: Optional[str] = None
@@ -318,12 +344,64 @@ class Webhook:
         return cls(**_webhook_fields(raw, region))
 
 
+@dataclass(kw_only=True)
+class WebhookDelivery:
+    """One delivery of an event to a webhook endpoint (status: pending, delivering, delivered,
+    failed or refused)."""
+
+    id: str
+    webhook_id: str = ""
+    event_id: str = ""
+    event_type: str = ""
+    resource_type: str = ""
+    resource_id: str = ""
+    status: str = ""
+    attempts: int = 0
+    max_attempts: int = 0
+    response_status: Optional[int] = None
+    last_error: Optional[str] = None
+    next_attempt_at: Optional[datetime] = None
+    last_attempt_at: Optional[datetime] = None
+    delivered_at: Optional[datetime] = None
+    redelivery_of: Optional[str] = None
+    created_at: Optional[datetime] = None
+    region: Optional[str] = None
+    raw: Raw = field(default_factory=dict)
+
+    @classmethod
+    def from_raw(cls, raw: Raw, region: Optional[str]) -> "WebhookDelivery":
+        code = raw.get("response_status")
+        return cls(
+            id=str(raw.get("id")),
+            webhook_id=str(raw.get("webhook_id") or ""),
+            event_id=str(raw.get("event_id") or ""),
+            event_type=str(raw.get("event_type") or ""),
+            resource_type=str(raw.get("resource_type") or ""),
+            resource_id=str(raw.get("resource_id") or ""),
+            status=str(raw.get("status") or ""),
+            attempts=_i(raw, "attempts"),
+            max_attempts=_i(raw, "max_attempts"),
+            response_status=int(code) if isinstance(code, int) else None,
+            last_error=_s(raw, "last_error"),
+            next_attempt_at=parse_time(raw.get("next_attempt_at")),
+            last_attempt_at=parse_time(raw.get("last_attempt_at")),
+            delivered_at=parse_time(raw.get("delivered_at")),
+            redelivery_of=_s(raw, "redelivery_of"),
+            created_at=parse_time(raw.get("created_at")),
+            region=region,
+            raw=raw,
+        )
+
+
 def _webhook_fields(raw: Raw, region: Optional[str]) -> dict[str, Any]:
     return {
         "id": str(raw.get("id")),
         "url": str(raw.get("url") or ""),
         "events": _l(raw, "events"),
         "active": raw.get("active") is not False,
+        "secret_version": _i(raw, "secret_version", 1),
+        "previous_secret_expires_at": parse_time(raw.get("previous_secret_expires_at")),
+        "lease_lead_seconds": raw.get("lease_lead_seconds") if isinstance(raw.get("lease_lead_seconds"), int) else None,
         "created_at": parse_time(raw.get("created_at")),
         "updated_at": parse_time(raw.get("updated_at")),
         "region": region,
@@ -1110,10 +1188,41 @@ class PlanOffer:
     max_concurrent_boxes: int = 0
     max_vcpu_per_box: int = 0
     network_egress: bool = False
+    #: Longest build or lab host lease, in hours; never 0 (Free 1, Pro 4, Team 12, Enterprise custom).
     max_lease_hours: int = 0
+    #: Open build or lab host leases at once; -1 is unlimited.
+    max_concurrent_leases: int = 0
+    #: Most vCPUs one lease may take.
+    max_vcpu_per_lease: int = 0
+    #: Network a lease gets: ``registry`` (package registries only) or ``full``.
+    lease_network: str = ""
+    #: Lab hosts the organization may register; -1 is unlimited (per seat when ``lab_hosts_per_seat``).
+    max_lab_hosts: int = 0
+    lab_hosts_per_seat: bool = False
+    #: Vault key/value stores the organization may create; -1 is unlimited.
+    max_vault_stores: int = 0
+    #: Vault secrets the organization may keep; -1 is unlimited.
+    max_vault_secrets: int = 0
     object_storage_gb: int = 0
     overage_allowed: bool = False
     overage_minor_per_vcpu_hour: int = 0
+    #: What a box's network is: ``allowlist`` (Free) or ``open``.
+    network_mode: str = ""
+    #: What a vCPU is: ``shared`` (a fair share on a busy host, never above the box's own) or ``dedicated``.
+    vcpu_kind: str = ""
+    #: A new paid subscription starts with overage on and this customer spend cap (dollars per period; 0: none).
+    overage_default_on: bool = False
+    default_spend_cap_usd: int = 0
+    #: The longest a sandbox lives, in hours; -1 is unlimited.
+    max_session_hours: int = 0
+    #: A box may burst to this many times its base vCPUs (0: no burst).
+    burst_multiplier: int = 0
+    #: Workspaces the organization may hold; -1 is unlimited.
+    max_workspaces: int = 0
+    #: A sandbox's port may have a public preview link.
+    public_previews: bool = False
+    #: How long the audit log is kept searchable, in days.
+    audit_retention_days: int = 0
     features: list[str] = field(default_factory=list)
     raw: Raw = field(default_factory=dict)
 
@@ -1131,9 +1240,25 @@ class PlanOffer:
             max_vcpu_per_box=_i(raw, "max_vcpu_per_box"),
             network_egress=_b(raw, "network_egress"),
             max_lease_hours=_i(raw, "max_lease_hours"),
+            max_concurrent_leases=_i(raw, "max_concurrent_leases"),
+            max_vcpu_per_lease=_i(raw, "max_vcpu_per_lease"),
+            lease_network=str(raw.get("lease_network") or ""),
+            max_lab_hosts=_i(raw, "max_lab_hosts"),
+            lab_hosts_per_seat=_b(raw, "lab_hosts_per_seat"),
+            max_vault_stores=_i(raw, "max_vault_stores"),
+            max_vault_secrets=_i(raw, "max_vault_secrets"),
             object_storage_gb=_i(raw, "object_storage_gb"),
             overage_allowed=_b(raw, "overage_allowed"),
             overage_minor_per_vcpu_hour=_i(raw, "overage_minor_per_vcpu_hour"),
+            network_mode=str(raw.get("network_mode") or ""),
+            vcpu_kind=str(raw.get("vcpu_kind") or ""),
+            overage_default_on=_b(raw, "overage_default_on"),
+            default_spend_cap_usd=_i(raw, "default_spend_cap_usd"),
+            max_session_hours=_i(raw, "max_session_hours"),
+            burst_multiplier=_i(raw, "burst_multiplier"),
+            max_workspaces=_i(raw, "max_workspaces"),
+            public_previews=_b(raw, "public_previews"),
+            audit_retention_days=_i(raw, "audit_retention_days"),
             features=_l(raw, "features"),
             raw=raw,
         )
@@ -1151,6 +1276,10 @@ class PlanState:
     pending_plan: Optional[str] = None
     pending_interval: Optional[str] = None
     pending_effective_at: Optional[datetime] = None
+    #: Seats that take effect at ``pending_effective_at`` (a seat decrease waits for the period end).
+    pending_seats: Optional[int] = None
+    #: The subscription has no card for its renewal.
+    payment_method_missing: bool = False
     raw: Raw = field(default_factory=dict)
 
     @classmethod
@@ -1166,14 +1295,30 @@ class PlanState:
             pending_plan=_s(raw, "pending_plan"),
             pending_interval=_s(raw, "pending_interval"),
             pending_effective_at=parse_time(raw.get("pending_effective_at")),
+            pending_seats=raw["pending_seats"] if isinstance(raw.get("pending_seats"), int) and not isinstance(raw.get("pending_seats"), bool) else None,
+            payment_method_missing=_b(raw, "payment_method_missing"),
             raw=raw,
         )
 
 
 @dataclass(kw_only=True)
 class CreditBalance:
+    """The credit balance of the usage window.
+
+    ``month`` is the UTC calendar month the usage window starts in. The window itself is
+    ``period_start`` to ``period_end`` (``resets_at`` is the same moment as ``period_end``):
+    ``period_kind`` is ``billing_period`` (a paid plan's Stripe period, or a monthly slice of a
+    yearly one), ``signup_anniversary`` (the Free plan month from one sign-up anniversary to the
+    next) or ``calendar_month``. ``allowance_prorated`` is true when the included credits are
+    pro rata because the plan or seats changed in the window, or the window was cut short.
+    """
+
     month: str = ""
     resets_at: Optional[datetime] = None
+    period_start: Optional[datetime] = None
+    period_end: Optional[datetime] = None
+    period_kind: str = ""
+    allowance_prorated: bool = False
     included_vcpu_hours: str = ""
     used_vcpu_hours: str = ""
     remaining_vcpu_hours: str = ""
@@ -1185,6 +1330,10 @@ class CreditBalance:
         return cls(
             month=str(raw.get("month") or ""),
             resets_at=parse_time(raw.get("resets_at")),
+            period_start=parse_time(raw.get("period_start")),
+            period_end=parse_time(raw.get("period_end")),
+            period_kind=str(raw.get("period_kind") or ""),
+            allowance_prorated=_b(raw, "allowance_prorated"),
             included_vcpu_hours=str(raw.get("included_vcpu_hours") or ""),
             used_vcpu_hours=str(raw.get("used_vcpu_hours") or ""),
             remaining_vcpu_hours=str(raw.get("remaining_vcpu_hours") or ""),
@@ -1201,6 +1350,14 @@ class Billing:
     offer: PlanOffer
     balance: CreditBalance
     plans: list[PlanOffer] = field(default_factory=list)
+    #: Paid seats taken, pending invitations included.
+    seats_in_use: int = 0
+    #: Members suspended because the paid seats fell below the members (``user_id``, ``email``,
+    #: ``display_name``, ``suspended_at``); restored automatically when seats are bought.
+    suspended_members: list[Raw] = field(default_factory=list)
+    #: The seat or plan charge being collected before it applies (``id``, ``kind``, ``status``
+    #: ``charging`` or ``authentication_required``, ``hosted_invoice_url``, ...), or None.
+    open_charge: Optional[Raw] = None
     raw: Raw = field(default_factory=dict)
 
     @classmethod
@@ -1210,6 +1367,9 @@ class Billing:
             offer=PlanOffer.from_raw(_obj(raw, "offer")),
             balance=CreditBalance.from_raw(_obj(raw, "balance")),
             plans=[PlanOffer.from_raw(p) for p in raw.get("plans") or [] if isinstance(p, dict)],
+            seats_in_use=_i(raw, "seats_in_use"),
+            suspended_members=[m for m in raw.get("suspended_members") or [] if isinstance(m, dict)],
+            open_charge=raw["open_charge"] if isinstance(raw.get("open_charge"), dict) else None,
             raw=raw,
         )
 
@@ -1239,18 +1399,185 @@ class Checkout:
 
 
 @dataclass(kw_only=True)
+class DailyUsage:
+    """The rolling 24-hour cap of a plan that has one (Free). ``at_cap``: running boxes are paused and
+    starts refused until ``retry_at``."""
+
+    window_seconds: int = 0
+    used_vcpu_seconds: int = 0
+    limit_vcpu_seconds: int = 0
+    left_vcpu_seconds: int = 0
+    at_cap: bool = False
+    retry_at: Optional[datetime] = None
+
+    @classmethod
+    def from_raw(cls, raw: Raw) -> "DailyUsage":
+        return cls(
+            window_seconds=_i(raw, "window_seconds"),
+            used_vcpu_seconds=_i(raw, "used_vcpu_seconds"),
+            limit_vcpu_seconds=_i(raw, "limit_vcpu_seconds"),
+            left_vcpu_seconds=_i(raw, "left_vcpu_seconds"),
+            at_cap=_b(raw, "at_cap"),
+            retry_at=parse_time(raw.get("retry_at")),
+        )
+
+
+@dataclass(kw_only=True)
+class PeriodUsage:
+    """The allowance's billing period (the organization's own anniversary)."""
+
+    starts_at: Optional[datetime] = None
+    resets_at: Optional[datetime] = None
+    used_vcpu_seconds: int = 0
+    limit_vcpu_seconds: int = 0
+    left_vcpu_seconds: int = 0
+
+    @classmethod
+    def from_raw(cls, raw: Raw) -> "PeriodUsage":
+        return cls(
+            starts_at=parse_time(raw.get("starts_at")),
+            resets_at=parse_time(raw.get("resets_at")),
+            used_vcpu_seconds=_i(raw, "used_vcpu_seconds"),
+            limit_vcpu_seconds=_i(raw, "limit_vcpu_seconds"),
+            left_vcpu_seconds=_i(raw, "left_vcpu_seconds"),
+        )
+
+
+@dataclass(kw_only=True)
+class RampUsage:
+    """The new-account ramp of the Free plan. ``lift_with`` are the signals that lift it now
+    (``github_account``, ``card``, ``operator_approval``); empty when it is not active."""
+
+    active: bool = False
+    ends_at: Optional[datetime] = None
+    max_boxes: int = 0
+    daily_vcpu_seconds: int = 0
+    trust_signals: list[str] = field(default_factory=list)
+    lift_with: list[str] = field(default_factory=list)
+
+    @classmethod
+    def from_raw(cls, raw: Raw) -> "RampUsage":
+        return cls(
+            active=_b(raw, "active"),
+            ends_at=parse_time(raw.get("ends_at")),
+            max_boxes=_i(raw, "max_boxes"),
+            daily_vcpu_seconds=_i(raw, "daily_vcpu_seconds"),
+            trust_signals=_l(raw, "trust_signals"),
+            lift_with=_l(raw, "lift_with"),
+        )
+
+
+@dataclass(kw_only=True)
+class UsageLimits:
+    """The plan's limits as the usage answer carries them (vCPU-seconds where named so; -1 is unlimited)."""
+
+    plan: str = ""
+    max_boxes: int = 0
+    vcpu_seconds: int = 0
+    gpus: bool = False
+    fair_use: bool = False
+    daily_vcpu_seconds: int = 0
+    ramp_days: int = 0
+    ramp_max_boxes: int = 0
+    ramp_daily_vcpu_seconds: int = 0
+    trust_github_min_age_days: int = 0
+
+    @classmethod
+    def from_raw(cls, raw: Raw) -> "UsageLimits":
+        return cls(
+            plan=str(raw.get("plan") or ""),
+            max_boxes=_i(raw, "max_boxes"),
+            vcpu_seconds=_i(raw, "vcpu_seconds"),
+            gpus=_b(raw, "gpus"),
+            fair_use=_b(raw, "fair_use"),
+            daily_vcpu_seconds=_i(raw, "daily_vcpu_seconds"),
+            ramp_days=_i(raw, "ramp_days"),
+            ramp_max_boxes=_i(raw, "ramp_max_boxes"),
+            ramp_daily_vcpu_seconds=_i(raw, "ramp_daily_vcpu_seconds"),
+            trust_github_min_age_days=_i(raw, "trust_github_min_age_days"),
+        )
+
+
+@dataclass(kw_only=True)
+class Identity:
+    """What a login linked (``GET /api/v1/sandscale/identity``)."""
+
+    github_linked: bool = False
+    github_linked_at: Optional[datetime] = None
+    #: The linked account is older than the plan's age: it lifts the new-account ramp.
+    github_account_old_enough: bool = False
+    card_verified: bool = False
+    #: ``account_exists`` when the last card was refused because another login holds it.
+    card_refusal: Optional[str] = None
+    raw: Raw = field(default_factory=dict)
+
+    @classmethod
+    def from_raw(cls, raw: Raw) -> "Identity":
+        return cls(
+            github_linked=_b(raw, "github_linked"),
+            github_linked_at=parse_time(raw.get("github_linked_at")),
+            github_account_old_enough=_b(raw, "github_account_old_enough"),
+            card_verified=_b(raw, "card_verified"),
+            card_refusal=_s(raw, "card_refusal") or None,
+            raw=raw,
+        )
+
+
+@dataclass(kw_only=True)
+class GithubLinkStart:
+    """A started GitHub link: send the person to ``authorize_url``, then ``github_complete`` with the code and ``state``."""
+
+    authorize_url: str = ""
+    state: str = ""
+    expires_at: Optional[datetime] = None
+
+    @classmethod
+    def from_raw(cls, raw: Raw) -> "GithubLinkStart":
+        return cls(authorize_url=str(raw.get("authorize_url") or ""), state=str(raw.get("state") or ""), expires_at=parse_time(raw.get("expires_at")))
+
+
+@dataclass(kw_only=True)
+class CodeModeUsage:
+    """Code mode runs (scripts and searches) and the vCPU-seconds they were charged: each run's CPU
+    time rounded up to the whole second."""
+
+    runs: int = 0
+    vcpu_seconds: int = 0
+
+    @classmethod
+    def from_raw(cls, raw: Raw) -> "CodeModeUsage":
+        return cls(runs=_i(raw, "runs"), vcpu_seconds=_i(raw, "vcpu_seconds"))
+
+
+@dataclass(kw_only=True)
 class Usage:
     month: str = ""
     vcpu_seconds_used: int = 0
     vcpu_seconds_left: int = 0
     running_boxes: int = 0
     running_by_region: dict[str, int] = field(default_factory=dict)
+    limits: Optional[UsageLimits] = None
+    #: Set when the organization has a daily cap.
+    daily: Optional[DailyUsage] = None
+    #: Set for the Free plan.
+    period: Optional[PeriodUsage] = None
+    ramp: Optional[RampUsage] = None
+    #: ``held``, ``unclaimed`` or ``held_by_another`` (a start is refused ``free_already_claimed``); Free only.
+    free_claim: Optional[str] = None
+    #: Code mode runs of the same window; their vCPU-seconds are part of ``vcpu_seconds_used``.
+    code_mode: Optional[CodeModeUsage] = None
     raw: Raw = field(default_factory=dict)
 
     @classmethod
     def from_raw(cls, raw: Raw) -> "Usage":
         by = _obj(raw, "running_by_region")
         return cls(
+            limits=UsageLimits.from_raw(_obj(raw, "limits")) if raw.get("limits") else None,
+            daily=DailyUsage.from_raw(_obj(raw, "daily")) if raw.get("daily") else None,
+            period=PeriodUsage.from_raw(_obj(raw, "period")) if raw.get("period") else None,
+            ramp=RampUsage.from_raw(_obj(raw, "ramp")) if raw.get("ramp") else None,
+            free_claim=_s(_obj(raw, "free"), "claim"),
+            code_mode=CodeModeUsage.from_raw(_obj(raw, "code_mode")) if raw.get("code_mode") else None,
             month=str(raw.get("month") or ""),
             vcpu_seconds_used=_i(raw, "vcpu_seconds_used"),
             vcpu_seconds_left=_i(raw, "vcpu_seconds_left"),

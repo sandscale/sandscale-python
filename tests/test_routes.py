@@ -1,12 +1,11 @@
 # Copyright 2026 Neural Inverse
 # SPDX-License-Identifier: Apache-2.0
-"""The routes this SDK calls. The test fails when the SDK calls a route not listed here and, when
-SANDSCALE_ROUTE_INVENTORY names the server's route inventory files (colon separated; the source
-repository sets it), when the server stops mounting one of them."""
+"""The routes this SDK calls. The test fails when the server stops mounting one of them (the
+route inventory of the Keystone repository, which cmd/server's contract test proves matches the
+live router), or when the SDK calls a route not listed here."""
 
 from __future__ import annotations
 
-import os
 import re
 from pathlib import Path
 from typing import Iterator
@@ -19,8 +18,14 @@ from .mock_server import MockServer, Recorded, Reply
 
 ROUTES = [
     "GET /api/v1/regions",
+    "POST /api/v1/sandbox/code/tasks",
+    "GET /api/v1/sandbox/code/tasks/{}",
+    "POST /api/v1/sandbox/code/search",
+    "GET /api/v1/sandbox/code/policy",
+    "PUT /api/v1/sandbox/code/policy",
     "POST /api/v1/sandbox/instances",
     "GET /api/v1/sandbox/instances",
+    "GET /api/v1/sandbox/activity",
     "GET /api/v1/sandbox/instances/{}",
     "DELETE /api/v1/sandbox/instances/{}",
     "POST /api/v1/sandbox/instances/{}/pause",
@@ -34,6 +39,18 @@ ROUTES = [
     "GET /api/v1/sandbox/instances/{}/logs",
     "PUT /api/v1/sandbox/instances/{}/files",
     "GET /api/v1/sandbox/instances/{}/files",
+    "POST /api/v1/sandbox/volumes",
+    "GET /api/v1/sandbox/volumes",
+    "GET /api/v1/sandbox/volumes/{}",
+    "DELETE /api/v1/sandbox/volumes/{}",
+    "POST /api/v1/sandbox/instances/{}/volumes",
+    "GET /api/v1/sandbox/instances/{}/volumes",
+    "POST /api/v1/sandbox/instances/{}/volumes/{}/commit",
+    "DELETE /api/v1/sandbox/instances/{}/volumes/{}",
+    "POST /api/v1/sandbox/instances/{}/caches/restore",
+    "POST /api/v1/sandbox/instances/{}/caches/save",
+    "GET /api/v1/sandbox/caches",
+    "DELETE /api/v1/sandbox/caches/{}",
     "GET /api/v1/orgs/{}/workspaces",
     "GET /api/v1/orgs/{}/workspaces/{}",
     "POST /api/v1/orgs/{}/workspaces/{}/start",
@@ -65,7 +82,13 @@ ROUTES = [
     "PUT /api/v1/sandbox/policy",
     "GET /api/v1/sandbox/webhooks",
     "POST /api/v1/sandbox/webhooks",
+    "GET /api/v1/sandbox/webhooks/{}",
+    "GET /api/v1/sandbox/webhooks/event-types",
     "DELETE /api/v1/sandbox/webhooks/{}",
+    "POST /api/v1/sandbox/webhooks/{}/rotate-secret",
+    "POST /api/v1/sandbox/webhooks/{}/test",
+    "GET /api/v1/sandbox/webhooks/{}/deliveries",
+    "POST /api/v1/sandbox/webhooks/{}/deliveries/{}/redeliver",
     "GET /api/v1/sandbox/traces",
     "GET /api/v1/sandbox/traces/{}",
     "GET /api/v1/sandbox/trace-export",
@@ -122,25 +145,29 @@ ROUTES = [
     "DELETE /api/v1/orgs/{}/sandscale/billing/plan/pending",
     "POST /api/v1/orgs/{}/sandscale/billing/checkout",
     "GET /api/v1/sandscale/usage",
+    "GET /api/v1/sandscale/identity",
+    "POST /api/v1/sandscale/identity/github/start",
+    "POST /api/v1/sandscale/identity/github/complete",
     "GET /api/v1/account/api-keys",
     "POST /api/v1/account/api-keys",
     "POST /api/v1/account/api-keys/{}/rotate",
     "DELETE /api/v1/account/api-keys/{}",
 ]
 
-#: The server's route inventory files, colon separated. The source repository sets
-#: SANDSCALE_ROUTE_INVENTORY; without it the contract check is skipped.
-INVENTORY_FILES = [Path(p) for p in os.environ.get("SANDSCALE_ROUTE_INVENTORY", "").split(":") if p]
+INVENTORY = Path(__file__).resolve().parents[4] / "modules/access/internal/routes/testdata/routes.txt"
+#: The routes of every mux with their product line (cmd/server's contract test): it also lists
+#: routes the first inventory has not caught up with (the run trace routes).
+PRODUCT_LINE_INVENTORY = Path(__file__).resolve().parents[4] / "cmd/server/testdata/product_line_routes.txt"
 
 
-@pytest.mark.skipif(not INVENTORY_FILES or not all(p.exists() for p in INVENTORY_FILES), reason="SANDSCALE_ROUTE_INVENTORY is not set")
+@pytest.mark.skipif(not INVENTORY.exists(), reason="the route inventory is only in the Keystone repository")
 def test_server_mounts_every_route() -> None:
-    mounted: set[str] = set()
-    for inventory in INVENTORY_FILES:
-        for line in inventory.read_text().splitlines():
-            m = re.match(r"^(?:\S+ )?((?:GET|POST|PUT|PATCH|DELETE) /\S*)", line)
-            if m:
-                mounted.add(re.sub(r"\{[^}/]*\}", "{}", m.group(1)))
+    mounted = {re.sub(r"\{[^}/]*\}", "{}", line.strip()) for line in INVENTORY.read_text().splitlines() if line.strip()}
+    if PRODUCT_LINE_INVENTORY.exists():
+        for line in PRODUCT_LINE_INVENTORY.read_text().splitlines():
+            parts = line.split("\t")[0].split(" ")
+            if len(parts) == 3:
+                mounted.add(re.sub(r"\{[^}/]*\}", "{}", f"{parts[1]} {parts[2]}"))
     missing = [r for r in ROUTES if r not in mounted]
     assert missing == [], f"routes the SDK calls that the server no longer mounts: {missing}"
 
@@ -149,11 +176,31 @@ def test_server_mounts_every_route() -> None:
 def api() -> Iterator[MockServer]:
     server = MockServer()
     lease = {"id": "l", "pool_id": "p", "state": "active", "workspace_id": "w"}
+    volume = {"id": "v", "name": "deps", "status": "ready", "version": 1, "size_bytes": 0, "max_bytes": 1, "readers": 0}
     for route in ROUTES:
         method, pattern = route.split(" ")
 
         def handler(_req: Recorded, reply: Reply, route: str = route, method: str = method) -> None:
-            if route == "GET /api/v1/regions":
+            if route.startswith(("POST /api/v1/sandbox/code/tasks", "GET /api/v1/sandbox/code/tasks")):
+                reply.json(200, {"task_id": "t", "state": "succeeded", "result": 1, "console": []})
+                return
+            if route == "POST /api/v1/sandbox/code/search":
+                reply.json(200, {"result": [], "console": [], "truncated": False})
+                return
+            if route.endswith("/code/policy"):
+                reply.json(200, {"ask_first": []})
+                return
+            if method == "DELETE" and ("/volumes" in route or "/caches" in route):
+                reply.json(204)
+            elif method == "GET" and route.endswith(("/volumes", "/caches")):
+                reply.json(200, {"data": []})
+            elif "/caches/" in route:
+                reply.json(200, {"key": "k", "ecosystem": "npm", "path": "/root/.npm", "hit": False, "saved": False, "exists": False, "size_bytes": 0})
+            elif route == "POST /api/v1/sandbox/instances/{}/volumes":
+                reply.json(201, {"id": "a", "volume_id": "v", "instance_id": "x", "mode": "rw", "mount_path": "/data", "base_version": 0})
+            elif "/volumes" in route:
+                reply.json(201 if route == "POST /api/v1/sandbox/volumes" else 200, volume)
+            elif route == "GET /api/v1/regions":
                 reply.json(200, {"regions": [{"id": "us1", "status": "live", "api_url": server.url}]})
             elif route.endswith("/logs"):
                 reply.sse([("done", {})])
@@ -202,6 +249,7 @@ def test_sdk_calls_exactly_the_listed_routes(api: MockServer) -> None:
     s = c.sandboxes
     s.create(region="us")
     s.list()
+    s.activity()
     s.get("x")
     s.stop("x")
     s.pause("x")
@@ -215,6 +263,18 @@ def test_sdk_calls_exactly_the_listed_routes(api: MockServer) -> None:
     list(s.logs("x", "r"))
     s.write_file("x", "/workspace/a", "a")
     s.read_file("x", "/workspace/a")
+    s.attach_volume("x", "v", "/data")
+    s.list_attachments("x")
+    s.commit_volume("x", "v")
+    s.detach_volume("x", "v", commit=False)
+    s.restore_cache("x", ecosystem="npm", lockfile="/workspace/package-lock.json")
+    s.save_cache("x", ecosystem="npm", lockfile="/workspace/package-lock.json")
+    c.volumes.create("deps", max_bytes=1)
+    c.volumes.list()
+    c.volumes.get("v")
+    c.volumes.delete("v")
+    c.caches.list()
+    c.caches.delete("c")
     w = c.workspaces
     w.list()
     w.get("w")
@@ -248,8 +308,19 @@ def test_sdk_calls_exactly_the_listed_routes(api: MockServer) -> None:
     c.policy.get()
     c.policy.set(max_cpu=1)
     c.webhooks.list()
-    c.webhooks.create(url="https://h.test/x")
+    c.webhooks.create(url="https://h.test/x", events=["sandbox.created"])
+    c.webhooks.event_types()
+    c.webhooks.get("w")
     c.webhooks.delete("w")
+    c.webhooks.rotate_secret("w")
+    c.webhooks.test("w")
+    c.webhooks.list_deliveries("w")
+    c.webhooks.redeliver("w", "d")
+    c.execute("return 1")
+    c.tasks.get("t")
+    c.search('return api.find("box")')
+    c.code_policy.get()
+    c.code_policy.set([])
     c.traces.list()
     c.traces.get("a" * 32)
     c.traces.get_export()
@@ -308,6 +379,9 @@ def test_sdk_calls_exactly_the_listed_routes(api: MockServer) -> None:
     a.cancel_pending_plan_change()
     a.checkout(plan="pro", interval="month")
     a.usage()
+    a.identity()
+    a.github_start()
+    a.github_complete("c", "s")
     a.regions()
     a.list_api_keys()
     a.create_api_key(name="n", expires_at="2027-01-01T00:00:00Z")

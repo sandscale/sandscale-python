@@ -310,6 +310,49 @@ def test_stop_pause_resume_snapshot(api: MockServer, sleeps: list[float]) -> Non
     assert [s.id for s in c.sandboxes.list_snapshots("sb-1")] == ["sn-1"]
 
 
+def test_volumes(api: MockServer, sleeps: list[float]) -> None:
+    vol = {
+        "id": "vol-1", "name": "deps", "region": "us-east-1", "status": "ready", "version": 2, "size_bytes": 10,
+        "max_bytes": 1024, "created_by": "u", "writer_instance_id": "sb-1", "readers": 1,
+    }
+    api.json("POST", "/api/v1/sandbox/volumes", 201, vol)
+    api.json("POST", "/api/v1/sandbox/instances/{}/volumes", 201, {
+        "id": "att-1", "volume_id": "vol-1", "volume_name": "deps", "instance_id": "sb-1", "mode": "ro",
+        "mount_path": "/data/deps", "base_version": 2, "attached_by": "u",
+    })
+    api.json("POST", "/api/v1/sandbox/instances/{}/volumes/{}/commit", 200, {**vol, "version": 3})
+    api.on("DELETE", "/api/v1/sandbox/instances/{}/volumes/{}", lambda _r, reply: reply.json(204))
+    c = make(api, sleeps)
+    v = c.volumes.create("deps", max_bytes=1024)
+    assert (v.id, v.version, v.max_bytes, v.writer_instance_id, v.readers) == ("vol-1", 2, 1024, "sb-1", 1)
+    assert api.requests[0].json() == {"name": "deps", "max_bytes": 1024}
+    a = c.sandboxes.attach_volume("sb-1", "vol-1", "/data/deps", mode="ro")
+    assert (a.id, a.mode, a.base_version) == ("att-1", "ro", 2)
+    assert api.requests[1].json() == {"volume_id": "vol-1", "mount_path": "/data/deps", "mode": "ro"}
+    c.sandboxes.attach_volume("sb-1", "vol-1", "/data/deps")
+    assert api.requests[2].json()["mode"] == "rw"
+    assert c.sandboxes.commit_volume("sb-1", "vol-1").version == 3
+    c.sandboxes.detach_volume("sb-1", "vol-1")
+    c.sandboxes.detach_volume("sb-1", "vol-1", commit=False)
+    assert [r.query for r in api.requests[4:]] == [{}, {"commit": "false"}]
+
+
+def test_caches(api: MockServer, sleeps: list[float]) -> None:
+    api.json("POST", "/api/v1/sandbox/instances/{}/caches/restore", 200, {
+        "cache_id": "c-1", "key": "k", "ecosystem": "npm", "path": "/root/.npm", "hit": True, "saved": False, "exists": True, "size_bytes": 5,
+    })
+    api.json("POST", "/api/v1/sandbox/instances/{}/caches/save", 200, {
+        "key": "k", "ecosystem": "npm", "path": "/root/.npm", "hit": False, "saved": False, "exists": True, "size_bytes": 5,
+    })
+    c = make(api, sleeps)
+    r = c.sandboxes.restore_cache("sb-1", ecosystem="npm", lockfile="/workspace/package-lock.json")
+    assert (r.cache_id, r.hit, r.size_bytes) == ("c-1", True, 5)
+    assert api.requests[0].json() == {"ecosystem": "npm", "lockfile": "/workspace/package-lock.json"}
+    r = c.sandboxes.save_cache("sb-1", ecosystem="npm", lockfile="/workspace/package-lock.json", path="/root/.npm")
+    assert (r.saved, r.exists) == (False, True)
+    assert api.requests[1].json() == {"ecosystem": "npm", "lockfile": "/workspace/package-lock.json", "path": "/root/.npm"}
+
+
 def test_files(api: MockServer, sleeps: list[float]) -> None:
     api.json("PUT", "/api/v1/sandbox/instances/{}/files", 200, {})
 
@@ -374,6 +417,25 @@ def test_run_reads_the_run_without_a_result_in_done(api: MockServer, sleeps: lis
     api.json("GET", "/api/v1/sandbox/runs/{}", 200, {"id": "r3", "status": "timed_out", "exit_code": 124, "duration_ms": 9})
     res = make(api, sleeps).sandboxes.run("sb-1", ["sleep", "9"], on_stdout=lambda _d: None)
     assert (res.run_id, res.exit_code, res.timed_out, res.duration_ms, res.streamed) == ("r3", 124, True, 9, True)
+
+
+def test_run_output_and_command_errors(api: MockServer, sleeps: list[float]) -> None:
+    api.json(
+        "GET",
+        "/api/v1/sandbox/runs/{}/output",
+        200,
+        {"run_id": "r4", "instance_id": "sb-1", "status": "failed", "exit_code": 127, "finished": True,
+         "output_available": True, "stdout": "", "stderr": "command not found: go\n",
+         "output_expires_at": "2026-11-23T10:00:00Z"},
+    )
+    out = make(api, sleeps).sandboxes.run_output("r4")
+    assert api.requests[0].route == "GET /api/v1/sandbox/runs/{}/output"
+    assert (out.run_id, out.exit_code, out.finished, out.output_available, out.stderr, out.reason) == (
+        "r4", 127, True, True, "command not found: go\n", None)
+    assert out.output_expires_at is not None
+    api.json("POST", "/api/v1/sandbox/instances/{}/exec", 200, {"run_id": "r5", "exit_code": -1, "stdout": "", "stderr": "", "error": "the sandbox could not run the command"})
+    res = make(api, sleeps).sandboxes.run("sb-1", ["true"])
+    assert (res.exit_code, res.error) == (-1, "the sandbox could not run the command")
 
 
 def test_run_with_a_result_answer_delivers_it_once(api: MockServer, sleeps: list[float]) -> None:
@@ -469,7 +531,7 @@ def test_build_hosts_lab_and_certificate(api: MockServer, sleeps: list[float]) -
     assert (got.serial, got.principals, got.ssh) == ("1", ["nib-1"], {"user": "nib-1"})
 
 
-# --- Sandscale regions ------------------------------------------------------
+# --- Sandscale regions (decision 12) ------------------------------------------------------
 
 
 def _recording(urls: list[str]) -> httpx.Client:
@@ -478,21 +540,22 @@ def _recording(urls: list[str]) -> httpx.Client:
         if request.url.path == "/api/v1/regions":
             return httpx.Response(
                 200,
-                json={"regions": [{"id": "us1", "status": "live", "api_url": "https://api.us1.region.example.test"}, {"id": "eu1", "status": "coming_soon"}]},
+                json={"regions": [{"id": "us1", "status": "live", "api_url": "https://api.us1.keystone.neuralinverse.io"}, {"id": "eu1", "status": "coming_soon"}]},
             )
         return httpx.Response(200, json={"data": [], "id": "sb", "status": "running"})
 
     return httpx.Client(transport=httpx.MockTransport(handler))
 
 
-def test_sandscale_regions_use_their_own_hosts() -> None:
+def test_sandscale_us_is_direct_and_eu_goes_through_the_global_api() -> None:
     urls: list[str] = []
     c = Sandscale(api_key="k", http_client=_recording(urls))
     c.sandboxes.get("sb", region="eu")
     c.sandboxes.get("sb", region="us1")
     c.sandboxes.get("sb")
+    # A regional cell takes no global API key: the global plane forwards to eu1 (region=eu1).
     assert urls == [
-        "https://api.eu.sandscale.dev/api/v1/sandbox/instances/sb",
+        "https://api.sandscale.dev/api/v1/sandbox/instances/sb?region=eu1",
         "https://api.us.sandscale.dev/api/v1/sandbox/instances/sb",
         "https://api.sandscale.dev/api/v1/sandbox/instances/sb",
     ]
@@ -501,12 +564,29 @@ def test_sandscale_regions_use_their_own_hosts() -> None:
     assert info.value.code == "region_unknown"
 
 
+def test_sandscale_refuses_a_us_only_route_for_eu_before_any_request() -> None:
+    urls: list[str] = []
+    c = Sandscale(api_key="k", http_client=_recording(urls))
+    with pytest.raises(RegionError) as info:
+        c.templates.get("t1", region="eu")
+    assert info.value.code == "region_unsupported"
+    assert urls == []
+    c.templates.get("t1")
+    c.templates.get("t1", region="us")
+    assert urls == [
+        "https://api.sandscale.dev/api/v1/sandbox/templates/t1",
+        "https://api.us.sandscale.dev/api/v1/sandbox/templates/t1",
+    ]
+    c.sandboxes.get("sb", region="eu")
+    assert urls[-1] == "https://api.sandscale.dev/api/v1/sandbox/instances/sb?region=eu1"
+
+
 def test_sandscale_lists_live_regions_through_their_hosts() -> None:
     urls: list[str] = []
     result = Sandscale(api_key="k", http_client=_recording(urls)).sandboxes.list()
     assert [p.region for p in result.pages] == ["us"]
     assert urls == ["https://api.sandscale.dev/api/v1/regions", "https://api.us.sandscale.dev/api/v1/sandbox/instances"]
-    assert not any("region.example.test" in u for u in urls)
+    assert not any("keystone.neuralinverse.io" in u for u in urls)
 
 
 def test_wrong_region_stays_typed() -> None:
@@ -515,3 +595,46 @@ def test_wrong_region_stays_typed() -> None:
     with pytest.raises(RegionError) as info:
         Sandscale(api_key="k", http_client=client).sandboxes.get("sb", region="us")
     assert info.value.region == "eu1"
+
+
+# --- Free fair-use refusals ---------------------------------------------------------------
+
+
+def test_free_daily_limit_carries_retry_at(api: MockServer, sleeps: list[float]) -> None:
+    from sandscale import FreeDailyLimitError
+
+    body = {
+        "error": {"code": "free_daily_limit", "message": "cap"},
+        "limit": {"limit": "daily_vcpu_hours", "allowed": 15, "used": 15, "allowed_vcpu_seconds": 54000, "plan": "free", "retry_at": "2026-11-19T10:01:00Z"},
+    }
+    api.json("POST", "/api/v1/sandbox/instances", 429, body, {"Retry-After": "60"})
+    with pytest.raises(FreeDailyLimitError) as info:
+        make(api, sleeps).sandboxes.create(template="builtin:base")
+    err = info.value
+    assert isinstance(err, LimitExceededError)
+    assert err.retry_at is not None and err.retry_at.isoformat() == "2026-11-19T10:01:00+00:00"
+    assert (err.fair_use.limit, err.fair_use.allowed, err.fair_use.allowed_vcpu_seconds, err.fair_use.plan) == ("daily_vcpu_hours", 15, 54000, "free")
+
+
+def test_free_limit_under_details_and_ramp_lift(api: MockServer, sleeps: list[float]) -> None:
+    from sandscale import FreeMonthlyLimitError, FreeNewAccountLimitError
+
+    api.json("POST", "/api/v1/sandbox/instances", 402, {"error": {"code": "free_monthly_limit", "message": "used", "details": {"limit": {"resets_at": "2026-11-30T12:00:00Z"}}}})
+    with pytest.raises(FreeMonthlyLimitError) as m:
+        make(api, sleeps).sandboxes.create(template="builtin:base")
+    assert m.value.resets_at is not None and m.value.resets_at.day == 30
+    api.json("POST", "/api/v1/sandbox/instances", 429, {"error": {"code": "free_new_account_limit", "message": "new"}, "limit": {"limit": "ramp_boxes", "ramp_ends_at": "2026-11-25T00:00:00Z", "lift": ["github_account", "card", "operator_approval"]}})
+    with pytest.raises(FreeNewAccountLimitError) as r:
+        make(api, sleeps).sandboxes.create(template="builtin:base")
+    assert r.value.lift == ("github_account", "card", "operator_approval") and r.value.ramp_ends_at is not None
+
+
+def test_free_already_claimed_and_account_exists(api: MockServer, sleeps: list[float]) -> None:
+    from sandscale import AccountExistsError, FreeAlreadyClaimedError
+
+    api.json("POST", "/api/v1/sandbox/instances", 403, error_body("free_already_claimed", "another organization holds Free"))
+    with pytest.raises(FreeAlreadyClaimedError):
+        make(api, sleeps).sandboxes.create(template="builtin:base")
+    api.json("POST", "/api/v1/sandbox/instances", 409, error_body("account_exists", "sign in"))
+    with pytest.raises(AccountExistsError):
+        make(api, sleeps).sandboxes.create(template="builtin:base")

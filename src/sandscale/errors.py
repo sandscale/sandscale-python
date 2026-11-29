@@ -14,6 +14,8 @@ import email.utils
 import json
 import re
 import time
+from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Mapping, Optional
 
 
@@ -74,16 +76,152 @@ class ConflictError(SandscaleError):
     """409: the resource is not in a state that allows the call (paused, ended, busy)."""
 
 
+@dataclass(frozen=True)
+class LimitInfo:
+    """What a 402 limit answer names in its details: the plan, which limit refused and, when the
+    server sent them, the value in use and the largest the plan allows (``max_*``)."""
+
+    plan: Optional[str] = None
+    limit: Optional[str] = None
+    used: Optional[int] = None
+    max: Optional[int] = None
+
+
+@dataclass(frozen=True)
+class PlanRefusal:
+    """What a ``feature_not_in_plan`` answer names: the feature, the lowest plan that includes it
+    and the sentences the server wrote for the customer. Every field is the server's, as sent."""
+
+    #: The price book feature, e.g. ``sandscale.sso``.
+    feature: Optional[str] = None
+    #: The feature's name, e.g. ``Single sign-on``.
+    feature_title: Optional[str] = None
+    #: What the feature gives, one sentence.
+    gives: Optional[str] = None
+    #: The lowest plan that includes it, e.g. ``team``.
+    plan: Optional[str] = None
+    #: How the customer reads that plan, e.g. ``Team``.
+    plan_name: Optional[str] = None
+
+
 class LimitExceededError(SandscaleError):
     """A plan, quota or usage limit refused the call (402, or a quota or limit code)."""
+
+    #: The plan and limit the answer names (402 limit codes), as sent; empty when it named none.
+    limit_info: LimitInfo = LimitInfo()
+
+
+def _when(value: Any) -> Optional[datetime]:
+    if not isinstance(value, str):
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _n(value: Any) -> Optional[int]:
+    return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+@dataclass(frozen=True)
+class FairUseLimit:
+    """The ledger's refusal as the server sent it (``limit`` in the answer of a refused start)."""
+
+    #: ``daily_vcpu_hours``, ``vcpu_hours``, ``free_plan``, ``ramp_boxes`` or ``ramp_daily_vcpu_hours``.
+    limit: Optional[str] = None
+    plan: Optional[str] = None
+    allowed: Optional[int] = None
+    used: Optional[int] = None
+    allowed_vcpu_seconds: Optional[int] = None
+    used_vcpu_seconds: Optional[int] = None
+    #: When the rolling 24-hour cap next has room.
+    retry_at: Optional[datetime] = None
+    #: When the Free allowance renews (the organization's billing anniversary).
+    resets_at: Optional[datetime] = None
+    #: When the new-account ramp ends by itself.
+    ramp_ends_at: Optional[datetime] = None
+    #: Trust signals that lift the ramp now: ``github_account``, ``card``, ``operator_approval``.
+    lift: tuple[str, ...] = field(default_factory=tuple)
+
+    @classmethod
+    def from_raw(cls, raw: Optional[Mapping[str, Any]]) -> "FairUseLimit":
+        r = raw or {}
+        lift = r.get("lift")
+        return cls(
+            limit=r["limit"] if isinstance(r.get("limit"), str) else None,
+            plan=r["plan"] if isinstance(r.get("plan"), str) else None,
+            allowed=_n(r.get("allowed")),
+            used=_n(r.get("used")),
+            allowed_vcpu_seconds=_n(r.get("allowed_vcpu_seconds")),
+            used_vcpu_seconds=_n(r.get("used_vcpu_seconds")),
+            retry_at=_when(r.get("retry_at")),
+            resets_at=_when(r.get("resets_at")),
+            ramp_ends_at=_when(r.get("ramp_ends_at")),
+            lift=tuple(x for x in lift if isinstance(x, str)) if isinstance(lift, list) else (),
+        )
+
+
+class _FreeLimit(LimitExceededError):
+    """Base of the Free fair-use refusals: ``fair_use`` is the ledger's refusal as sent."""
+
+    def __init__(self, status: int, code: str, message: str, *, limit: Optional[Mapping[str, Any]] = None, **extra: Any) -> None:
+        super().__init__(status, code, message, **extra)
+        self.fair_use = FairUseLimit.from_raw(limit)
+
+
+class FreeDailyLimitError(_FreeLimit):
+    """429 ``free_daily_limit``: the Free plan's vCPU-hours of the last 24 hours are used. Running boxes are
+    paused (nothing is deleted); starts and resumes work again at ``retry_at``."""
+
+    @property
+    def retry_at(self) -> Optional[datetime]:
+        return self.fair_use.retry_at
+
+
+class FreeMonthlyLimitError(_FreeLimit):
+    """402 ``free_monthly_limit``: the Free allowance of this billing period is used; it renews at ``resets_at``."""
+
+    @property
+    def resets_at(self) -> Optional[datetime]:
+        return self.fair_use.resets_at
+
+
+class FreeNewAccountLimitError(_FreeLimit):
+    """429 ``free_new_account_limit``: a new account's boxes or daily vCPU-hours are capped. ``lift`` names the
+    trust signals that lift it now, ``ramp_ends_at`` is when it ends by itself, ``retry_at`` is set for the daily cap."""
+
+    @property
+    def lift(self) -> tuple[str, ...]:
+        return self.fair_use.lift
+
+    @property
+    def ramp_ends_at(self) -> Optional[datetime]:
+        return self.fair_use.ramp_ends_at
+
+    @property
+    def retry_at(self) -> Optional[datetime]:
+        return self.fair_use.retry_at
 
 
 class RateLimitError(LimitExceededError):
     """429: too many requests; retry after ``retry_after`` seconds."""
 
 
+class FreeAlreadyClaimedError(PermissionDeniedError):
+    """403 ``free_already_claimed``: another organization of your login holds the Free plan."""
+
+
+class AccountExistsError(ConflictError):
+    """409 ``account_exists``: one person has one Sandscale login; sign in to your existing account. The
+    server gives the same answer whichever of the address, a GitHub account or a card matched."""
+
+
 class EntitlementError(SandscaleError):
     """The organization's plan does not include this, or payment is required."""
+
+    #: For ``feature_not_in_plan``: the feature and the plan that includes it, as the server sent them.
+    plan_refusal: PlanRefusal = PlanRefusal()
 
 
 class RegionError(SandscaleError):
@@ -134,10 +272,21 @@ _BY_STATUS: dict[int, type[SandscaleError]] = {
 }
 
 
+_FAIR_USE: dict[str, type[SandscaleError]] = {
+    "free_daily_limit": FreeDailyLimitError,
+    "free_monthly_limit": FreeMonthlyLimitError,
+    "free_new_account_limit": FreeNewAccountLimitError,
+    "free_already_claimed": FreeAlreadyClaimedError,
+    "account_exists": AccountExistsError,
+}
+
+
 def error_for(status: int, code: str, message: str, **extra: Any) -> SandscaleError:
     """Sorts a server answer into its error class."""
     cls: type[SandscaleError]
-    if _KILL_SWITCH.search(code):
+    if code in _FAIR_USE:
+        cls = _FAIR_USE[code]
+    elif _KILL_SWITCH.search(code):
         cls = KillSwitchError
     elif code == "wrong_region" or code.startswith("region_"):
         cls = RegionError
@@ -159,11 +308,20 @@ def error_for(status: int, code: str, message: str, **extra: Any) -> SandscaleEr
         cls = ServerError
     else:
         cls = SandscaleError
-    return cls(status, code, message, **extra)
+    if not issubclass(cls, _FreeLimit):
+        extra.pop("limit", None)
+    plan_refusal = extra.pop("plan_refusal", None)
+    limit_info = extra.pop("limit_info", None)
+    err = cls(status, code, message, **extra)
+    if isinstance(err, EntitlementError) and plan_refusal is not None:
+        err.plan_refusal = plan_refusal
+    if isinstance(err, LimitExceededError) and limit_info is not None:
+        err.limit_info = limit_info
+    return err
 
 
 def parse_error(status: int, reason: str, text: str, headers: Mapping[str, str]) -> SandscaleError:
-    """Reads Keystone's error envelope ``{"error": {"code", "message", "request_id",
+    """Reads Sandscale's error envelope ``{"error": {"code", "message", "request_id",
     "detail" | "details"}}``; the ``wrong_region`` answer also carries ``code`` and ``region``
     at the top level."""
     code = f"http_{status}"
@@ -187,6 +345,32 @@ def parse_error(status: int, reason: str, text: str, headers: Mapping[str, str])
         for key in ("detail", "details"):
             if err.get(key) is not None:
                 extra["details"] = err[key]
+        limit = body.get("limit")
+        if limit is None and isinstance(extra.get("details"), dict):
+            limit = extra["details"].get("limit")
+        if isinstance(limit, dict):
+            extra["limit"] = limit
+        det = extra["details"] if isinstance(extra.get("details"), dict) else {}
+
+        def pick(key: str) -> Any:
+            return err.get(key) if err.get(key) is not None else det.get(key)
+
+        def as_text(value: Any) -> Optional[str]:
+            return value if isinstance(value, str) and value != "" else None
+
+        refusal = PlanRefusal(
+            feature=as_text(pick("feature")),
+            feature_title=as_text(pick("feature_title")),
+            gives=as_text(pick("gives")),
+            plan=as_text(pick("plan")),
+            plan_name=as_text(pick("plan_name")),
+        )
+        if refusal != PlanRefusal():
+            extra["plan_refusal"] = refusal
+        max_key = next((k for k, v in det.items() if k.startswith("max_") and isinstance(v, (int, float)) and not isinstance(v, bool)), None)
+        info = LimitInfo(plan=as_text(det.get("plan")), limit=as_text(det.get("limit")) or as_text(det.get("field")), used=_n(det.get("used")), max=_n(det[max_key]) if max_key else None)
+        if info != LimitInfo():
+            extra["limit_info"] = info
         region = err.get("region") or body.get("region") or body.get("home_region")
         if isinstance(region, str):
             extra["region"] = region

@@ -46,7 +46,7 @@ class LabHosts:
 
 
 class AgentCloud:
-    """Agent Cloud tasks: background coding-agent tasks, through Keystone's lead routes (never
+    """Agent Cloud tasks: background coding-agent tasks, through Sandscale's lead routes (never
     the device agent). These routes need a signed-in person's token; an API key is refused with
     403 ``person_required``. ``grant_id`` defaults to ``current``, the caller's one active lead grant."""
 

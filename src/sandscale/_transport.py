@@ -11,7 +11,7 @@ import random
 import re
 import time
 from types import MappingProxyType
-from typing import Any, Callable, Iterator, Mapping, Optional, Union
+from typing import Any, Callable, Dict, Iterator, Mapping, Optional, Union
 from urllib.parse import urlsplit
 
 import httpx
@@ -28,12 +28,23 @@ from .errors import (
 )
 
 DEFAULT_BASE_URL = "https://api.sandscale.dev"
-#: Sandscale's regional APIs ; api.sandscale.dev routes to the request's region,
+#: Sandscale's regional APIs (decision 12); api.sandscale.dev routes to the request's region,
 #: US by default.
 SANDSCALE_REGION_URLS: Mapping[str, str] = MappingProxyType(
     {"us": "https://api.us.sandscale.dev", "eu": "https://api.eu.sandscale.dev"}
 )
 _FRONT_DOOR_HOST = "api.sandscale.dev"
+#: Regions the front door forwards to: the global plane serves us1 itself, so a call for another
+#: region goes to api.sandscale.dev with ``region=<cell id>`` and the global plane sends it on. A
+#: regional host does not accept a global API key or sign-in token (regional cells create no API
+#: keys; docs/cloud/multi-region.md 19.2).
+_REGIONAL_COMPUTE_PATHS = (
+    re.compile(r"^/api/v1/sandbox/instances(/|$)"),
+    re.compile(r"^/api/v1/orgs/[^/]+/workspaces(/|$)"),
+    re.compile(r"^/api/v1/orgs/[^/]+/build/leases(/|$)"),
+    re.compile(r"^/api/v1/orgs/[^/]+/build/pools/[^/]+/leases(/|$)"),
+)
+_FORWARDED_REGION_IDS: Mapping[str, str] = MappingProxyType({"eu": "eu1"})
 
 
 def _sandscale_region(region: str) -> str:
@@ -118,11 +129,34 @@ class Transport:
     def region_of(self, region: Optional[str]) -> Optional[str]:
         return region if region is not None else self.region
 
+    def forwarded_region(self, region: Optional[str]) -> Optional[str]:
+        """The cell id a call names in its ``region`` query when the front door forwards it
+        (``eu`` is ``eu1``), else None."""
+        if region is None or not self._sandscale or region in self._region_urls:
+            return None
+        return _FORWARDED_REGION_IDS.get(_sandscale_region(region))
+
+    def _forward_params(self, region: Optional[str], path: str, params: Dict[str, Any]) -> None:
+        """Adds ``region=<cell id>`` for a region the front door forwards, and refuses (before any
+        request) a route that is served in the US only: objects, templates, policy, webhooks,
+        snapshots, traces, lab hosts, agent tasks and the rest would run there, in the wrong region."""
+        forwarded = self.forwarded_region(region)
+        if forwarded is None:
+            return
+        if not any(p.match(path) for p in _REGIONAL_COMPUTE_PATHS):
+            raise RegionError(
+                0,
+                "region_unsupported",
+                f"{path} is served in the US only; region {region} applies to sandboxes, workspaces and build leases. "
+                "Omit region (or use us) for this call",
+            )
+        params.setdefault("region", forwarded)
+
     def origin_for(self, region: Optional[str]) -> str:
         """The API origin of a region. Explicit ``region_urls`` win. On Sandscale (the front door
         api.sandscale.dev) a region is one of Sandscale's regional APIs, ``us`` and ``eu``
-        (a region id such as ``us1`` names the same), with no lookup. Against
-        another base URL (a self-hosted Keystone) the region is looked up in the server's public
+        (decision 12; a region id such as ``us1`` names the same), with no lookup. Against
+        another base URL (a self-hosted Sandscale) the region is looked up in the server's public
         region list (GET /api/v1/regions): an exact id, or the one live region whose id is the
         name followed by digits."""
         if region is None:
@@ -134,7 +168,7 @@ class Transport:
             if url is None:
                 names = " or ".join(SANDSCALE_REGION_URLS)
                 raise RegionError(0, "region_unknown", f"Sandscale has no region {region}; use {names}")
-            return url
+            return self.base_url if _sandscale_region(region) in _FORWARDED_REGION_IDS else url
         entries = self._region_list()
         matches = [r for r in entries if r["id"] == region]
         if not matches:
@@ -196,19 +230,43 @@ class Transport:
         query: Optional[Mapping[str, Any]] = None,
         json_body: Any = None,
         timeout: Optional[float] = None,
+        idempotency_key: Optional[str] = None,
     ) -> Any:
-        """Sends one request and returns the parsed JSON (None for an empty body)."""
-        resp = self._call(method, path, region=region, query=query, json_body=json_body, timeout=timeout)
+        """Sends one request and returns the parsed JSON (None for an empty body).
+
+        ``idempotency_key`` is sent as ``Idempotency-Key``: the server runs the write once however
+        often it is sent, so a write with a key is retried like a read."""
+        resp = self._call(
+            method, path, region=region, query=query, json_body=json_body, timeout=timeout, idempotency_key=idempotency_key
+        )
         return resp.json() if resp.content else None
 
     def request_bytes(self, method: str, path: str, *, region: Optional[str] = None) -> bytes:
         """Sends one request and returns the response body unparsed (a download)."""
         return self._call(method, path, region=region, query=None, json_body=None, timeout=None).content
 
+    def request_raw(
+        self,
+        method: str,
+        path: str,
+        *,
+        region: Optional[str] = None,
+        query: Optional[Mapping[str, Any]] = None,
+        body: Optional[bytes] = None,
+        timeout: Optional[float] = None,
+    ) -> bytes:
+        """Sends raw bytes (``application/octet-stream``) and returns the raw answer: a streamed
+        file transfer."""
+        return self._call(
+            method, path, region=region, query=query, json_body=None, timeout=timeout, raw_body=body,
+            accept="application/octet-stream",
+        ).content
+
     def stream_lines(self, path: str, *, region: Optional[str], query: Mapping[str, Any]) -> Iterator[str]:
         """Opens a Server-Sent Events stream and yields its lines."""
         origin = self.origin_for(self.region_of(region))
         params = {k: v for k, v in query.items() if v is not None}
+        self._forward_params(self.region_of(region), path, params)
         headers = self._headers("text/event-stream")
         try:
             with self._http.stream(
@@ -240,15 +298,25 @@ class Transport:
         query: Optional[Mapping[str, Any]],
         json_body: Any,
         timeout: Optional[float],
+        idempotency_key: Optional[str] = None,
+        raw_body: Optional[bytes] = None,
+        accept: str = "application/json",
     ) -> httpx.Response:
         url = f"{self.origin_for(self.region_of(region))}{path}"
         params = {k: v for k, v in (query or {}).items() if v is not None}
-        headers = self._headers("application/json")
+        self._forward_params(self.region_of(region), path, params)
+        headers = self._headers(accept)
+        if idempotency_key:
+            headers["Idempotency-Key"] = idempotency_key
         content: Optional[bytes] = None
         if json_body is not None:
             headers["Content-Type"] = "application/json"
             content = json.dumps(json_body).encode()
-        retries = self._max_retries if method in _SAFE_METHODS else 0
+        elif raw_body is not None:
+            headers["Content-Type"] = "application/octet-stream"
+            content = raw_body
+        # A write with an idempotency key is retried like a read: the server runs it once.
+        retries = self._max_retries if method in _SAFE_METHODS or idempotency_key else 0
         attempt = 0
         while True:
             error: SandscaleError

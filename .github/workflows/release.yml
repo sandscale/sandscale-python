@@ -1,9 +1,10 @@
 # Copyright 2026 Neural Inverse
 # SPDX-License-Identifier: Apache-2.0
 
-# Publishes sandscale to PyPI when a v* tag is pushed, through PyPI trusted publishing (OIDC):
-# no PyPI token is stored anywhere. PyPI trusts this repository, this workflow file (release.yml)
-# and the environment `pypi`. Attestations (PEP 740) are attached automatically.
+# Publishes sandscale to PyPI when a v* tag is pushed. Until a trusted publisher (OIDC) is
+# registered on PyPI, the upload uses the project's API token, the secret PYPI_API_TOKEN of the
+# environment `pypi` (never printed, never in this repository); attestations (PEP 740) need
+# trusted publishing and are off until then.
 # See RELEASING.md for the one-time setup.
 name: release
 
@@ -28,7 +29,7 @@ jobs:
           have="$(python -c "import tomllib;print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")"
           test "$want" = "$have" || { echo "tag $GITHUB_REF_NAME but pyproject.toml is $have"; exit 1; }
           grep -q "VERSION = \"$want\"" src/sandscale/_version.py || { echo "_version.py does not carry $want"; exit 1; }
-      - run: pip install -e ".[dev]"
+      - run: pip install -e ".[dev,langchain,openai-agents]"
       - run: pytest
       - run: mypy src tests
       - run: python -m build
@@ -42,10 +43,16 @@ jobs:
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
-      id-token: write # PyPI trusted publishing
+      id-token: write # kept for PyPI trusted publishing once it is set up on PyPI
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: dist
           path: dist/
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
+        with:
+          # An API token of the project (environment secret of `pypi`), until a trusted publisher
+          # is registered on PyPI. PEP 740 attestations need trusted publishing, so they are off.
+          password: ${{ secrets.PYPI_API_TOKEN }}
+          attestations: false
+          print-hash: true

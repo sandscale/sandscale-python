@@ -22,6 +22,12 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: ${{ matrix.python }}
-      - run: pip install -e ".[dev]"
+      # The LangChain and OpenAI Agents integrations need Python 3.11 or later; on 3.10 the SDK is
+      # tested without them (their tests skip) and the type check runs on the later versions.
+      - if: matrix.python == '3.10'
+        run: pip install -e ".[dev]"
+      - if: matrix.python != '3.10'
+        run: pip install -e ".[dev,langchain,openai-agents]"
       - run: pytest
-      - run: mypy src tests
+      - if: matrix.python != '3.10'
+        run: mypy src tests

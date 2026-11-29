@@ -1,14 +1,23 @@
 # Copyright 2026 Neural Inverse
 # SPDX-License-Identifier: Apache-2.0
-"""Sandboxes, workspaces and build hosts."""
+"""Sandboxes, volumes, caches, workspaces and build hosts."""
 
 from __future__ import annotations
 
 import base64
+from dataclasses import dataclass
 import json
+import secrets
 import time
 from typing import Any, Callable, Iterator, List, Mapping, Optional, Sequence, TypeVar, Union
 
+from ._processes import (
+    PROCESS_KILL_SCRIPT,
+    PROCESS_LIST_SCRIPT,
+    PROCESS_LOGS_SCRIPT,
+    PROCESS_START_SCRIPT,
+    PROCESS_WAIT_PORT_SCRIPT,
+)
 from ._transport import Transport, seg
 from .errors import SandboxWakingError, SandscaleError, ServerError
 from .admin_models import (
@@ -26,6 +35,8 @@ from .admin_models import (
     WorkspaceBackup,
 )
 from .models import (
+    DependencyCache,
+    CacheResult,
     ConnectInfo,
     FileEntry,
     Lease,
@@ -35,11 +46,15 @@ from .models import (
     Pool,
     RegionPage,
     RunEnd,
+    RunOutput,
     RunResult,
     Sandbox,
+    SandboxActivity,
     Snapshot,
     SSHCertificate,
     VaultEnvRef,
+    Volume,
+    VolumeAttachment,
     Workspace,
     WorkspaceBuild,
     parse_time,
@@ -91,6 +106,40 @@ def _b64(data: Union[bytes, str]) -> str:
     return base64.b64encode(data.encode() if isinstance(data, str) else data).decode("ascii")
 
 
+@dataclass
+class ProcessStart:
+    """A background process of a sandbox, just started (``Sandboxes.start_process``)."""
+
+    process_id: str
+    pid: int
+
+
+@dataclass
+class ProcessInfo:
+    """A background process of a sandbox: state is ``running``, ``exited`` (with ``exit_code``) or ``lost``."""
+
+    process_id: str
+    state: str
+    command: str
+    exit_code: Optional[int] = None
+
+
+@dataclass
+class ProcessLogs:
+    """A read of a background process's output (``Sandboxes.process_logs``)."""
+
+    process_id: str
+    state: str
+    text: str
+    #: Pass as ``offset`` to read on from here.
+    next_offset: int
+    log_bytes: int
+    exit_code: Optional[int] = None
+
+
+#: How long one streamed file transfer may take (the server bounds it at 30 minutes).
+_TRANSFER_TIMEOUT = 1800.0
+
 class Sandboxes:
     def __init__(self, t: Transport) -> None:
         self._t = t
@@ -114,15 +163,22 @@ class Sandboxes:
         image: Optional[str] = None,
         runtime: Optional[str] = None,
         environment_id: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
         region: Optional[str] = None,
     ) -> Sandbox:
         """Starts a sandbox. Limits, entitlement and policy are decided by the server.
 
-        ``vault_env`` names Keystone Vault values for the sandbox's environment
+        ``idempotency_key`` makes the start safe to retry: the same key starts one sandbox (the
+        server stores it per organization), and a connection error or a 429, 502, 503 or 504 is
+        retried automatically.
+
+        ``vault_env`` names Sandscale Vault values for the sandbox's environment
         (``VaultEnvRef(name, path, field)`` or a mapping with those keys). The server reads each
         as the caller and hands it to the sandbox only: values never pass through the SDK.
 
-        ``network`` is the network mode (``none``, or ``allowlist`` where the plan has network),
+        ``network`` is the network mode (``none``, ``allowlist`` for the organization's hosts, or
+        ``full`` for any public host on ports 80 and 443 on Pro and higher; ``capabilities()``
+        says which the organization can use now),
         ``image`` an OCI image pinned by digest (``name@sha256:...``) on a worker that runs
         images of its own, ``runtime`` ``firecracker`` (or another runtime where allowed) and
         ``environment_id`` a cloud environment the launch options list."""
@@ -145,7 +201,7 @@ class Sandboxes:
             "environment_id": environment_id,
         }
         body = {k: v for k, v in fields.items() if v is not None}
-        raw = self._t.request("POST", "/api/v1/sandbox/instances", region=region, json_body=body)
+        raw = self._t.request("POST", "/api/v1/sandbox/instances", region=region, json_body=body, idempotency_key=idempotency_key)
         return Sandbox.from_raw(raw, self._t.region_of(region))
 
     def get(self, sandbox_id: str, *, region: Optional[str] = None) -> Sandbox:
@@ -170,6 +226,12 @@ class Sandboxes:
             return data, RegionPage(region=r, has_more=bool(raw.get("has_more")), next_cursor=raw.get("next_cursor"))
 
         return list_across_regions(self._t, region, one)
+
+    def activity(self, *, days: Optional[int] = None, region: Optional[str] = None) -> SandboxActivity:
+        """Your own commands (one per exec) per UTC day for the last ``days`` days ending today
+        (1 to 371, 365 by default), in one region. Other people's commands are never counted."""
+        raw = self._t.request("GET", "/api/v1/sandbox/activity", region=region, query={"days": days})
+        return SandboxActivity.from_raw(raw, self._t.region_of(region))
 
     def stop(self, sandbox_id: str, *, region: Optional[str] = None) -> None:
         """Stops the sandbox and releases it."""
@@ -229,7 +291,7 @@ class Sandboxes:
 
     def list_snapshots(self, sandbox_id: str, *, region: Optional[str] = None) -> List[Snapshot]:
         raw = self._t.request("GET", f"/api/v1/sandbox/instances/{seg(sandbox_id)}/snapshots", region=region)
-        # The server answers {"snapshots": [...]}.
+        # The server answers {"snapshots": [...]} (internal/sandboxapi/snapshots.go).
         return [Snapshot.from_raw(s, self._t.region_of(region)) for s in raw.get("snapshots") or []]
 
     def run(
@@ -293,6 +355,15 @@ class Sandboxes:
             # A server whose stream end carries no result: read the run.
             final = self._t.request("GET", f"/api/v1/sandbox/runs/{seg(run_id)}", region=region)
         return _run_result({**final, "run_id": run_id}, out["stdout"], out["stderr"], True)
+
+    def run_output(self, run_id: str, *, region: Optional[str] = None) -> RunOutput:
+        """Reads the output of a run started without waiting (``wait: False``), once it ended.
+
+        ``finished`` False: still running, read again later; ``output_available`` False with
+        ``reason`` ``"not_kept"``: no output is kept (a waited run's went to its caller, or the
+        retention in ``output_expires_at`` passed)."""
+        raw = self._t.request("GET", f"/api/v1/sandbox/runs/{seg(run_id)}/output", region=region)
+        return RunOutput.from_raw(raw)
 
     def logs(
         self,
@@ -359,6 +430,118 @@ class Sandboxes:
             raise SandscaleError(400, "not_a_file", f"{path} is not a regular file")
         return base64.b64decode(raw.get("content") or "")
 
+    def upload(
+        self, sandbox_id: str, path: str, data: Union[bytes, str], *, mode: Optional[str] = None, region: Optional[str] = None
+    ) -> None:
+        """Writes a file as a streamed transfer (raw bytes, up to the server's transfer bound, 1 GiB
+        by default), for files too large for ``write_file``. The file appears only once every byte
+        arrived."""
+        payload = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+        self._t.request_raw(
+            "PUT",
+            f"/api/v1/sandbox/instances/{seg(sandbox_id)}/files",
+            region=region,
+            query={"path": path, "mode": mode},
+            body=payload,
+            timeout=_TRANSFER_TIMEOUT,
+        )
+
+    def download(self, sandbox_id: str, path: str, *, region: Optional[str] = None) -> bytes:
+        """Reads a file as a streamed transfer (raw bytes, up to the server's transfer bound)."""
+        return self._t.request_raw(
+            "GET",
+            f"/api/v1/sandbox/instances/{seg(sandbox_id)}/files",
+            region=region,
+            query={"path": path, "raw": 1},
+            timeout=_TRANSFER_TIMEOUT,
+        )
+
+    def read_text(self, sandbox_id: str, path: str, *, region: Optional[str] = None) -> str:
+        """Reads a UTF-8 text file as a string (a file that is not valid UTF-8 raises UnicodeDecodeError)."""
+        return self.read_file(sandbox_id, path, region=region).decode("utf-8")
+
+    def start_process(
+        self,
+        sandbox_id: str,
+        command: str,
+        *,
+        workdir: Optional[str] = None,
+        env: Optional[Mapping[str, str]] = None,
+        region: Optional[str] = None,
+    ) -> "ProcessStart":
+        """Starts a shell line in the background and returns at once with its ``process_id``.
+
+        Read its output with :meth:`process_logs`, stop it with :meth:`kill_process`, wait for a port
+        with :meth:`wait_for_port`. The process, its log and its exit code live in the sandbox."""
+        process_id = "p" + secrets.token_hex(4)
+        out = self._shell(sandbox_id, PROCESS_START_SCRIPT, [process_id, workdir or "", command], region, env)
+        digits = out.strip()
+        return ProcessStart(process_id=process_id, pid=int(digits) if digits.isdigit() else 0)
+
+    def list_processes(self, sandbox_id: str, *, region: Optional[str] = None) -> List["ProcessInfo"]:
+        """The sandbox's background processes with their state (running, exited with an exit code, or lost)."""
+        out = self._shell(sandbox_id, PROCESS_LIST_SCRIPT, [], region)
+        procs: List[ProcessInfo] = []
+        for line in out.split("\n"):
+            f = line.split("\t")
+            if len(f) < 5:
+                continue
+            procs.append(
+                ProcessInfo(process_id=f[0], state=f[1], command="\t".join(f[4:]), exit_code=int(f[2]) if f[2] != "" else None)
+            )
+        return procs
+
+    def process_logs(
+        self,
+        sandbox_id: str,
+        process_id: str,
+        *,
+        offset: Optional[int] = None,
+        tail_bytes: int = 8192,
+        region: Optional[str] = None,
+    ) -> "ProcessLogs":
+        """Reads a process's output. With ``offset`` it reads from that byte and ``next_offset`` is where
+        to continue; without it, the last ``tail_bytes`` (at most 65536)."""
+        limit = min(max(tail_bytes, 1), 65536)
+        start = -1 if offset is None else offset
+        out = self._shell(sandbox_id, PROCESS_LOGS_SCRIPT, [process_id, str(start), str(limit)], region)
+        size_line, _, rest = out.partition("\n")
+        state_line, _, text = rest.partition("\n")
+        state = state_line.strip()
+        exit_code: Optional[int] = None
+        if state.startswith("exited "):
+            exit_code = int(state[len("exited ") :])
+            state = "exited"
+        size = int(size_line) if size_line.strip().isdigit() else 0
+        return ProcessLogs(
+            process_id=process_id,
+            state=state,
+            text=text,
+            next_offset=size if start < 0 else start + len(text),
+            log_bytes=size,
+            exit_code=exit_code,
+        )
+
+    def kill_process(self, sandbox_id: str, process_id: str, *, force: bool = False, region: Optional[str] = None) -> bool:
+        """Stops a background process (SIGTERM, or SIGKILL with ``force``). False when it was not running."""
+        out = self._shell(sandbox_id, PROCESS_KILL_SCRIPT, [process_id, "KILL" if force else "TERM"], region)
+        return out.strip() == "signalled"
+
+    def wait_for_port(self, sandbox_id: str, port: int, *, timeout: int = 30, region: Optional[str] = None) -> bool:
+        """Waits until a TCP port listens in the sandbox (default 30 s, at most 120). Whether it did."""
+        wait = min(max(timeout, 1), 120)
+        result = self.run(sandbox_id, ["sh", "-c", PROCESS_WAIT_PORT_SCRIPT, "sh", str(port), str(wait)], timeout=wait + 15, region=region)
+        return result.exit_code == 0 and result.stdout.strip() == "ready"
+
+    def _shell(
+        self, sandbox_id: str, script: str, args: List[str], region: Optional[str], env: Optional[Mapping[str, str]] = None
+    ) -> str:
+        result = self.run(sandbox_id, ["sh", "-c", script, "sh", *args], env=env, timeout=60, region=region)
+        if result.exit_code != 0:
+            first = (result.stderr.strip().splitlines() or [""])[0]
+            raise SandscaleError(422, "process_failed", f"{first or 'the command failed'} (exit {result.exit_code})")
+        return result.stdout
+
     def list_files(self, sandbox_id: str, path: str, *, region: Optional[str] = None) -> List[FileEntry]:
         raw = self._files(sandbox_id, path, region)
         if raw.get("type") != "dir":
@@ -369,12 +552,79 @@ class Sandboxes:
             for e in raw.get("entries") or []
         ]
 
+    def attach_volume(
+        self,
+        sandbox_id: str,
+        volume_id: str,
+        mount_path: str,
+        *,
+        mode: str = "rw",
+        region: Optional[str] = None,
+    ) -> VolumeAttachment:
+        """Attaches a persistent volume at ``mount_path`` (``mode`` ``"rw"`` or ``"ro"``). One
+        sandbox at a time may hold a volume read-write (409 volume_writer_attached otherwise)."""
+        body = {"volume_id": volume_id, "mount_path": mount_path, "mode": mode}
+        raw = self._t.request(
+            "POST", f"/api/v1/sandbox/instances/{seg(sandbox_id)}/volumes", region=region, json_body=body
+        )
+        return VolumeAttachment.from_raw(raw)
+
+    def list_attachments(self, sandbox_id: str, *, region: Optional[str] = None) -> List[VolumeAttachment]:
+        """The volumes attached to the sandbox."""
+        raw = self._t.request("GET", f"/api/v1/sandbox/instances/{seg(sandbox_id)}/volumes", region=region)
+        return [VolumeAttachment.from_raw(a) for a in raw.get("data") or []]
+
+    def commit_volume(self, sandbox_id: str, volume_id: str, *, region: Optional[str] = None) -> Volume:
+        """Writes a read-write attachment's contents back as the volume's next version (409
+        volume_read_only for a read-only attachment)."""
+        raw = self._t.request(
+            "POST", f"/api/v1/sandbox/instances/{seg(sandbox_id)}/volumes/{seg(volume_id)}/commit", region=region
+        )
+        return Volume.from_raw(raw, self._t.region_of(region))
+
+    def detach_volume(
+        self, sandbox_id: str, volume_id: str, *, commit: bool = True, region: Optional[str] = None
+    ) -> None:
+        """Detaches a volume; a read-write attachment is committed first unless ``commit=False``."""
+        self._t.request(
+            "DELETE",
+            f"/api/v1/sandbox/instances/{seg(sandbox_id)}/volumes/{seg(volume_id)}",
+            region=region,
+            query={"commit": None if commit else "false"},
+        )
+
+    def restore_cache(
+        self, sandbox_id: str, *, ecosystem: str, lockfile: str, path: Optional[str] = None, region: Optional[str] = None
+    ) -> CacheResult:
+        """Restores the organization's dependency cache for ``lockfile`` into the sandbox. The
+        server reads the lockfile in the sandbox and computes the key; ``hit`` says whether one
+        was restored. ``ecosystem`` is npm, pip, cargo or gomod."""
+        raw = self._t.request(
+            "POST",
+            f"/api/v1/sandbox/instances/{seg(sandbox_id)}/caches/restore",
+            region=region,
+            json_body=_cache_body(ecosystem, lockfile, path),
+        )
+        return CacheResult.from_raw(raw)
+
+    def save_cache(
+        self, sandbox_id: str, *, ecosystem: str, lockfile: str, path: Optional[str] = None, region: Optional[str] = None
+    ) -> CacheResult:
+        """Saves the sandbox's dependency directory as the lockfile's cache; an existing entry is
+        never overwritten (``exists``)."""
+        raw = self._t.request(
+            "POST",
+            f"/api/v1/sandbox/instances/{seg(sandbox_id)}/caches/save",
+            region=region,
+            json_body=_cache_body(ecosystem, lockfile, path),
+        )
+        return CacheResult.from_raw(raw)
     # --- ports, preview links, SSH ---------------------------------------------------------
 
     def expose_port(
         self, sandbox_id: str, port: int, *, ttl_seconds: Optional[int] = None, region: Optional[str] = None
     ) -> PortExposure:
-        """Opens a TCP port of the running sandbox to you alone, through Keystone."""
+        """Opens a TCP port of the running sandbox to you alone, through Sandscale."""
         body: Raw = {"port": port}
         if ttl_seconds is not None:
             body["ttl_seconds"] = ttl_seconds
@@ -439,6 +689,13 @@ class Sandboxes:
         return raw
 
 
+def _cache_body(ecosystem: str, lockfile: str, path: Optional[str]) -> Raw:
+    body: Raw = {"ecosystem": ecosystem, "lockfile": lockfile}
+    if path is not None:
+        body["path"] = path
+    return body
+
+
 def _vault_ref(ref: Union[VaultEnvRef, Mapping[str, str]]) -> dict[str, str]:
     if isinstance(ref, VaultEnvRef):
         return {"name": ref.name, "path": ref.path, "field": ref.field}
@@ -455,6 +712,7 @@ def _run_result(raw: Raw, stdout: str, stderr: str, streamed: bool) -> RunResult
         duration_ms=int(raw.get("duration_ms") or 0),
         oom_killed=raw.get("oom_killed") is True or raw.get("status") == "oom_killed",
         timed_out=raw.get("timed_out") is True or raw.get("status") == "timed_out",
+        error=(raw.get("error") or None) if isinstance(raw.get("error"), str) else None,
         streamed=streamed,
     )
 
@@ -465,6 +723,59 @@ def _json_object(text: str) -> Raw:
     except ValueError:
         return {}
     return value if isinstance(value, dict) else {}
+
+
+class Volumes:
+    """Persistent volumes of the organization; attach one with ``sandboxes.attach_volume``."""
+
+    def __init__(self, t: Transport) -> None:
+        self._t = t
+
+    def create(self, name: str, *, max_bytes: Optional[int] = None, region: Optional[str] = None) -> Volume:
+        """Creates an empty volume. Quota and size limits are decided by the server."""
+        body: Raw = {"name": name}
+        if max_bytes is not None:
+            body["max_bytes"] = max_bytes
+        raw = self._t.request("POST", "/api/v1/sandbox/volumes", region=region, json_body=body)
+        return Volume.from_raw(raw, self._t.region_of(region))
+
+    def get(self, volume_id: str, *, region: Optional[str] = None) -> Volume:
+        raw = self._t.request("GET", f"/api/v1/sandbox/volumes/{seg(volume_id)}", region=region)
+        return Volume.from_raw(raw, self._t.region_of(region))
+
+    def list(self, *, region: Optional[str] = None) -> ListResult[Volume]:
+        """Lists volumes: of one region when one is named, else of every live region."""
+
+        def one(r: Optional[str]) -> tuple[list[Volume], RegionPage]:
+            raw = self._t.request("GET", "/api/v1/sandbox/volumes", region=r)
+            return [Volume.from_raw(v, r) for v in raw.get("data") or []], RegionPage(region=r)
+
+        return list_across_regions(self._t, region, one)
+
+    def delete(self, volume_id: str, *, region: Optional[str] = None) -> None:
+        """Deletes a volume (409 volume_in_use while it is attached)."""
+        self._t.request("DELETE", f"/api/v1/sandbox/volumes/{seg(volume_id)}", region=region)
+
+
+class Caches:
+    """Dependency caches of the organization; restore and save them with
+    ``sandboxes.restore_cache`` and ``sandboxes.save_cache``. Keys are computed by the server
+    from the lockfile, and caches are shared within the organization only."""
+
+    def __init__(self, t: Transport) -> None:
+        self._t = t
+
+    def list(self, *, region: Optional[str] = None) -> ListResult[DependencyCache]:
+        """Lists cache entries: of one region when one is named, else of every live region."""
+
+        def one(r: Optional[str]) -> tuple[list[DependencyCache], RegionPage]:
+            raw = self._t.request("GET", "/api/v1/sandbox/caches", region=r)
+            return [DependencyCache.from_raw(c, r) for c in raw.get("data") or []], RegionPage(region=r)
+
+        return list_across_regions(self._t, region, one)
+
+    def delete(self, cache_id: str, *, region: Optional[str] = None) -> None:
+        self._t.request("DELETE", f"/api/v1/sandbox/caches/{seg(cache_id)}", region=region)
 
 
 class Workspaces:
