@@ -20,6 +20,7 @@ from ._version import VERSION
 from .errors import (
     APIConnectionError,
     ConfigurationError,
+    approval_pending,
     EntitlementError,
     KillSwitchError,
     RegionError,
@@ -37,7 +38,7 @@ _FRONT_DOOR_HOST = "api.sandscale.dev"
 #: Regions the front door forwards to: the global plane serves us1 itself, so a call for another
 #: region goes to api.sandscale.dev with ``region=<cell id>`` and the global plane sends it on. A
 #: regional host does not accept a global API key or sign-in token (regional cells create no API
-#: keys; docs/cloud/multi-region.md 19.2).
+#: keys; https://sandscale.dev/docs/concepts/regions).
 _REGIONAL_COMPUTE_PATHS = (
     re.compile(r"^/api/v1/sandbox/instances(/|$)"),
     re.compile(r"^/api/v1/orgs/[^/]+/workspaces(/|$)"),
@@ -115,6 +116,10 @@ class Transport:
         # Redirects are refused so a credential never follows one.
         self._http = http_client or httpx.Client(follow_redirects=False)
         self._regions: Optional[tuple[float, list[dict[str, Any]]]] = None
+        #: The API origin of the organization's home region, learned from a ``421 wrong_region``
+        #: answer's ``region_url`` (https://sandscale.dev/docs/concepts/regions): calls that
+        #: name no region go there from then on. None until such an answer.
+        self._home: Optional[str] = None
         #: Overridable for tests.
         self.sleep: Callable[[float], None] = time.sleep
 
@@ -160,14 +165,13 @@ class Transport:
         region list (GET /api/v1/regions): an exact id, or the one live region whose id is the
         name followed by digits."""
         if region is None:
-            return self.base_url
+            return self._home or self.base_url
         if region in self._region_urls:
             return self._region_urls[region]
         if self._sandscale:
             url = SANDSCALE_REGION_URLS.get(_sandscale_region(region))
             if url is None:
-                names = " or ".join(SANDSCALE_REGION_URLS)
-                raise RegionError(0, "region_unknown", f"Sandscale has no region {region}; use {names}")
+                raise _unknown_region(region, list(SANDSCALE_REGION_URLS))
             return self.base_url if _sandscale_region(region) in _FORWARDED_REGION_IDS else url
         entries = self._region_list()
         matches = [r for r in entries if r["id"] == region]
@@ -175,7 +179,7 @@ class Transport:
             pattern = re.compile(re.escape(region) + r"\d+")
             matches = [r for r in entries if pattern.fullmatch(r["id"])]
         if not matches:
-            raise RegionError(0, "region_unknown", f"the server lists no region {region}")
+            raise _unknown_region(region, [r["id"] for r in entries])
         if len(matches) > 1:
             names = ", ".join(r["id"] for r in matches)
             raise RegionError(0, "region_ambiguous", f"region {region} matches {names}; name one")
@@ -202,6 +206,21 @@ class Transport:
             if name in SANDSCALE_REGION_URLS and name not in out:
                 out.append(name)
         return out
+
+    def _home_origin(self, region_url: Optional[str]) -> Optional[str]:
+        """The origin of a ``wrong_region`` answer's ``region_url`` when it may receive this client's
+        credential: https, and one of Sandscale's regional APIs (on api.sandscale.dev) or an API URL
+        of the server's own region list (elsewhere). None otherwise: the error is then raised."""
+        origin = _https_origin(region_url)
+        if origin is None:
+            return None
+        if self._sandscale:
+            return origin if origin in SANDSCALE_REGION_URLS.values() else None
+        try:
+            entries = self._region_list()
+        except SandscaleError:
+            return None
+        return origin if any(_https_origin(r.get("api_url")) == origin for r in entries) else None
 
     def _region_list(self) -> list[dict[str, Any]]:
         if self._regions is not None and time.monotonic() - self._regions[0] < _REGION_LIST_TTL:
@@ -231,13 +250,14 @@ class Transport:
         json_body: Any = None,
         timeout: Optional[float] = None,
         idempotency_key: Optional[str] = None,
+        approval_id: Optional[str] = None,
     ) -> Any:
         """Sends one request and returns the parsed JSON (None for an empty body).
 
         ``idempotency_key`` is sent as ``Idempotency-Key``: the server runs the write once however
         often it is sent, so a write with a key is retried like a read."""
         resp = self._call(
-            method, path, region=region, query=query, json_body=json_body, timeout=timeout, idempotency_key=idempotency_key
+            method, path, region=region, query=query, json_body=json_body, timeout=timeout, idempotency_key=idempotency_key, approval_id=approval_id
         )
         return resp.json() if resp.content else None
 
@@ -252,14 +272,16 @@ class Transport:
         *,
         region: Optional[str] = None,
         query: Optional[Mapping[str, Any]] = None,
-        body: Optional[bytes] = None,
+        body: Any = None,
         timeout: Optional[float] = None,
+        content_type: str = "application/octet-stream",
+        accept: str = "application/octet-stream",
     ) -> bytes:
         """Sends raw bytes (``application/octet-stream``) and returns the raw answer: a streamed
         file transfer."""
         return self._call(
             method, path, region=region, query=query, json_body=None, timeout=timeout, raw_body=body,
-            accept="application/octet-stream",
+            accept=accept, content_type=content_type,
         ).content
 
     def stream_lines(self, path: str, *, region: Optional[str], query: Mapping[str, Any]) -> Iterator[str]:
@@ -276,6 +298,23 @@ class Transport:
                     resp.read()
                     raise parse_error(resp.status_code, resp.reason_phrase, resp.text, resp.headers)
                 yield from resp.iter_lines()
+        except httpx.TransportError as e:
+            raise APIConnectionError(f"GET {path} failed: {type(e).__name__}") from e
+
+    def stream_bytes(self, path: str, *, region: Optional[str], query: Mapping[str, Any]) -> Iterator[bytes]:
+        """Opens a raw download and yields its bytes as they arrive."""
+        origin = self.origin_for(self.region_of(region))
+        params = {k: v for k, v in query.items() if v is not None}
+        self._forward_params(self.region_of(region), path, params)
+        headers = self._headers("application/octet-stream")
+        try:
+            with self._http.stream(
+                "GET", f"{origin}{path}", params=params, headers=headers, timeout=httpx.Timeout(self._timeout, read=None)
+            ) as resp:
+                if resp.status_code >= 400:
+                    resp.read()
+                    raise parse_error(resp.status_code, resp.reason_phrase, resp.text, resp.headers)
+                yield from resp.iter_bytes()
         except httpx.TransportError as e:
             raise APIConnectionError(f"GET {path} failed: {type(e).__name__}") from e
 
@@ -299,32 +338,53 @@ class Transport:
         json_body: Any,
         timeout: Optional[float],
         idempotency_key: Optional[str] = None,
-        raw_body: Optional[bytes] = None,
+        raw_body: Any = None,
+        approval_id: Optional[str] = None,
         accept: str = "application/json",
+        content_type: str = "application/octet-stream",
     ) -> httpx.Response:
-        url = f"{self.origin_for(self.region_of(region))}{path}"
+        origin = self.origin_for(self.region_of(region))
+        url = f"{origin}{path}"
         params = {k: v for k, v in (query or {}).items() if v is not None}
         self._forward_params(self.region_of(region), path, params)
         headers = self._headers(accept)
         if idempotency_key:
             headers["Idempotency-Key"] = idempotency_key
-        content: Optional[bytes] = None
+        if approval_id:
+            headers["X-Keystone-Approval"] = approval_id
+        content: Any = None
         if json_body is not None:
             headers["Content-Type"] = "application/json"
             content = json.dumps(json_body).encode()
         elif raw_body is not None:
-            headers["Content-Type"] = "application/octet-stream"
+            headers["Content-Type"] = content_type
             content = raw_body
         # A write with an idempotency key is retried like a read: the server runs it once.
         retries = self._max_retries if method in _SAFE_METHODS or idempotency_key else 0
         attempt = 0
+        followed = False
         while True:
             error: SandscaleError
             try:
                 resp = self._send(method, url, headers, content, timeout, params)
+                if resp.status_code == 202:
+                    # The agent permission gate held the call for its person: nothing ran.
+                    pending = approval_pending(resp.text)
+                    if pending is not None:
+                        raise pending
                 if resp.status_code < 400:
                     return resp
                 error = parse_error(resp.status_code, resp.reason_phrase, resp.text, resp.headers)
+                # A call that named no region, answered 421 wrong_region with the home region's API:
+                # sent there once (a 421 was not processed, so even a write is safe to resend) and
+                # remembered. A call that named a region keeps the error: never moved silently.
+                if resp.status_code == 421 and error.code == "wrong_region" and self.region_of(region) is None and not followed:
+                    home = self._home_origin(error.region_url)
+                    if home is not None and home != origin:
+                        followed = True
+                        self._home = origin = home
+                        url = f"{origin}{path}"
+                        continue
                 if resp.status_code not in _RETRY_STATUSES or not _retryable(error):
                     raise error
             except APIConnectionError as e:
@@ -343,7 +403,7 @@ class Transport:
         method: str,
         url: str,
         headers: Mapping[str, str],
-        content: Optional[bytes],
+        content: Any,
         timeout: Optional[float],
         params: Optional[Mapping[str, Any]] = None,
     ) -> httpx.Response:
@@ -369,3 +429,25 @@ def seg(value: str) -> str:
     if not value:
         raise ConfigurationError("an id is empty")
     return quote(value, safe="")
+
+
+def _https_origin(url: Any) -> Optional[str]:
+    """``https://host[:port]`` of an https URL without user info; None for anything else."""
+    if not isinstance(url, str) or not url:
+        return None
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return None
+    if parts.scheme != "https" or not parts.hostname or parts.username is not None or parts.password is not None:
+        return None
+    return f"https://{parts.hostname}" + (f":{port}" if port else "")
+
+
+def _unknown_region(region: str, names: list[str]) -> RegionError:
+    """The error for a region that does not exist, naming the regions there are."""
+    listed = ", ".join(names) or "none"
+    return RegionError(
+        0, "unknown_region", f"{region} is not a region: the regions are {listed}. Nothing was done; name one of them, or leave region out."
+    )

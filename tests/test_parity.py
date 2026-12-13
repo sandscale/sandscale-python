@@ -258,6 +258,32 @@ def test_verify_is_on_the_service(c: Sandscale) -> None:
 TID = "4bf92f3577b34da6a3ce929d0e0e4736"
 
 
+def test_run_batch(api: MockServer, c: Sandscale) -> None:
+    res = {
+        "batch_id": "b1", "instance_id": "sb", "finished": True, "parallel": 2, "total": 2, "succeeded": 1, "failed": 1,
+        "not_started": 0, "running": 0, "queued": 0,
+        "results": [
+            {"index": 0, "name": "a", "run_id": "r0", "status": "completed", "finished": True, "exit_code": 0, "stdout": "ok", "stderr": ""},
+            {"index": 1, "run_id": "r1", "status": "failed", "finished": True, "exit_code": 1, "stdout": "", "stderr": "boom", "stderr_truncated": True},
+        ],
+        "notices": [{"id": "n", "kind": "batch_output_tail", "severity": "info", "message": "tail"}],
+    }
+    api.json("POST", "/api/v1/sandbox/instances/{}/exec/batch", 200, res)
+    b = c.sandboxes.run_batch("sb", [{"name": "a", "command": ["go", "test", "./a"]}, "go test ./b"], max_parallel=2, fail_fast=True, tail_bytes=64, timeout=120)
+    sent = last(api).json()
+    assert (sent["max_parallel"], sent["fail_fast"], sent["tail_bytes"], sent["timeout_sec"]) == (2, True, 64, 120)
+    assert sent["commands"][0] == {"name": "a", "command": ["go", "test", "./a"]}
+    assert sent["commands"][1]["command"][-1] == "go test ./b"
+    assert "wait" not in sent
+    assert (b.batch_id, b.failed, b.results[0].exit_code, b.results[1].stderr, b.results[1].stderr_truncated) == ("b1", 1, 0, "boom", True)
+    assert b.notices[0].kind == "batch_output_tail"
+
+    api.json("GET", "/api/v1/sandbox/instances/{}/exec/batch/{}", 200, {"batch_id": "b1", "finished": False, "results": [{"index": 0, "run_id": "r0", "status": "queued"}]})
+    b = c.sandboxes.batch("sb", "b1", wait=20, tail_bytes=10)
+    assert last(api).query["wait"] == "20" and last(api).query["tail_bytes"] == "10"
+    assert not b.finished and b.results[0].exit_code is None
+
+
 def test_sandbox_activity(api: MockServer, c: Sandscale) -> None:
     api.json(
         "GET",
@@ -348,7 +374,7 @@ def test_lifecycle_and_policy(api: MockServer, c: Sandscale) -> None:
 
 def test_access_keys_secret_returned_once_and_never_in_repr(api: MockServer, c: Sandscale) -> None:
     key = {"AccessKeyId": "AK1", "Principal": "p", "Description": "ci", "Status": "Active", "Permissions": ["read"], "Buckets": ["b1"], "Prefixes": [], "CIDRs": []}
-    api.json("POST", "/api/v1/svc/objects/CreateAccessKey", 200, {"AccessKey": key, "SecretAccessKey": "SECRET-VALUE-123"})
+    api.json("POST", "/api/v1/svc/objects/CreateAccessKey", 200, {"AccessKey": key, "SecretAccessKey": "SECRET-VALUE-123", "Ready": True})
     api.json("POST", "/api/v1/svc/objects/ListAccessKeys", 200, {"AccessKeys": [key], "CanManageAll": True})
     api.json("POST", "/api/v1/svc/objects/UpdateAccessKey", 200, {})
     api.json("POST", "/api/v1/svc/objects/DeleteAccessKey", 200, {})
@@ -356,7 +382,7 @@ def test_access_keys_secret_returned_once_and_never_in_repr(api: MockServer, c: 
     assert last(api).json() == {"Description": "ci", "ExpiresInDays": 30, "Permissions": ["read"], "Buckets": ["b1"]}
     assert isinstance(created, CreatedAccessKey) and created.secret_access_key == "SECRET-VALUE-123"
     assert "SECRET-VALUE" not in repr(created) and "SECRET-VALUE" not in str(created.access_key.raw)
-    assert created.access_key.access_key_id == "AK1"
+    assert created.access_key.access_key_id == "AK1" and created.ready is True
     keys = c.objects.list_access_keys(all=True)
     assert last(api).json() == {"All": True} and keys[0].buckets == ["b1"]
     c.objects.update_access_key("AK1", "Inactive")
@@ -618,6 +644,12 @@ def test_plain_500_is_not_retryable() -> None:
 # --- keep_awake and prepare ------------------------------------------------------------------
 
 
+def test_grow_disk(api: MockServer, c: Sandscale) -> None:
+    api.json("POST", "/api/v1/sandbox/instances/{}/disk", 200, {"id": "sb", "disk_mb": 40960, "previous_disk_mb": 10240, "extra_disk_mb": 30720})
+    assert c.sandboxes.grow_disk("sb", 40960)["extra_disk_mb"] == 30720
+    assert last(api).json() == {"disk_mb": 40960}
+
+
 def test_keep_awake_retries_a_waking_sandbox(api: MockServer, c: Sandscale) -> None:
     waits: list[float] = []
     c.transport.sleep = waits.append
@@ -656,7 +688,7 @@ def test_usage_fair_use_fields_and_identity(api: MockServer, c: Sandscale) -> No
             "limits": {"plan": "free", "max_boxes": 2, "vcpu_seconds": 540000, "gpus": False, "fair_use": True, "daily_vcpu_seconds": 54000, "ramp_days": 7, "ramp_max_boxes": 1, "ramp_daily_vcpu_seconds": 18000, "trust_github_min_age_days": 90},
             "daily": {"window_seconds": 86400, "used_vcpu_seconds": 54000, "limit_vcpu_seconds": 54000, "left_vcpu_seconds": 0, "at_cap": True, "retry_at": "2026-11-19T10:01:00Z"},
             "period": {"starts_at": "2026-10-31T12:00:00Z", "resets_at": "2026-11-30T12:00:00Z", "used_vcpu_seconds": 10, "limit_vcpu_seconds": 540000, "left_vcpu_seconds": 539990},
-            "ramp": {"active": True, "ends_at": "2026-11-25T00:00:00Z", "max_boxes": 1, "daily_vcpu_seconds": 18000, "trust_signals": [], "lift_with": ["github_account", "card", "operator_approval"]},
+            "ramp": {"active": True, "ends_at": "2026-11-25T00:00:00Z", "max_boxes": 1, "daily_vcpu_seconds": 18000, "trust_signals": [], "lift_with": ["github_account"], "github_min_age_days": 90},
             "free": {"claim": "held"},
         },
     )
@@ -667,7 +699,7 @@ def test_usage_fair_use_fields_and_identity(api: MockServer, c: Sandscale) -> No
     assert u.limits is not None and (u.limits.fair_use, u.limits.daily_vcpu_seconds, u.limits.ramp_max_boxes) == (True, 54000, 1)
     assert u.daily is not None and (u.daily.at_cap, u.daily.left_vcpu_seconds) == (True, 0) and u.daily.retry_at is not None
     assert u.period is not None and u.period.left_vcpu_seconds == 539990 and u.period.resets_at is not None
-    assert u.ramp is not None and u.ramp.active and u.ramp.lift_with == ["github_account", "card", "operator_approval"]
+    assert u.ramp is not None and u.ramp.active and u.ramp.lift_with == ["github_account"] and u.ramp.github_min_age_days == 90
     assert u.free_claim == "held"
     i = c.account.identity()
     assert (i.github_linked, i.github_account_old_enough, i.card_refusal) == (True, False, "account_exists")

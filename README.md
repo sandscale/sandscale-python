@@ -24,7 +24,7 @@ with Sandscale() as sandscale:  # SANDSCALE_API_KEY from the environment
     box = sandscale.sandboxes.create(template="builtin:python", timeout_seconds=600)
     # BUILTIN_TEMPLATES lists the built-ins: base (default), python, node, go, go_postgres (Go with PostgreSQL 17
     # running on 127.0.0.1:5432, TEST_DATABASE_URL set), minimal. The default image has
-    # Python 3 with pip, Node.js with npm, git, curl, a C compiler, jq and unzip (docs/sandbox/images.md).
+    # Python 3 with pip, Node.js with npm, git, curl, a C compiler, jq and unzip (https://sandscale.dev/docs/concepts/sandboxes).
     try:
         run = sandscale.sandboxes.run(
             box.id,
@@ -37,6 +37,8 @@ with Sandscale() as sandscale:  # SANDSCALE_API_KEY from the environment
     finally:
         sandscale.sandboxes.stop(box.id, region=box.region)
 ```
+
+A string command runs with `bash -lc` where the sandbox's image has bash and with `sh -c` otherwise; the exit code and quoting are the shell's own. Pass an array to run a program directly.
 
 ## Authentication
 
@@ -372,7 +374,7 @@ never retried. Calls that change something are sent once.
   every region, a credential of one region is refused in another with `wrong_region`
   (`RegionError`, with `region`).
 - **Vault environment on sandboxes** needs a server with `vault_env`
-  (docs/sandbox/vault-env.md in the Sandscale documentation). A server from before it ignores the
+  (https://sandscale.dev/docs/guides/vault-secrets). A server from before it ignores the
   field.
 - Synchronous client only; an asyncio client is a follow-up.
 

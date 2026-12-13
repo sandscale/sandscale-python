@@ -1,7 +1,7 @@
 # Copyright 2026 Neural Inverse
 # SPDX-License-Identifier: Apache-2.0
 """Code mode: ``Sandscale.execute``, ``Sandscale.tasks``, ``Sandscale.search`` and
-``Sandscale.code_policy`` (docs/architecture/sandscale-code-mode-contract.md).
+``Sandscale.code_policy``.
 
 A script runs on the server against the caller's typed API (``sandscale.<namespace>.<fn>(args)``)
 as the caller; the SDK only sends it and reads the task back. The server decides every call the

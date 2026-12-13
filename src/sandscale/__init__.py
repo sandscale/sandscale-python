@@ -15,12 +15,16 @@ carries the answer::
 """
 
 from __future__ import annotations
+from ._async import AsyncCommandHandle, AsyncSandboxes, AsyncSandboxHandle, AsyncSandscale
+from ._handle import CommandHandle, SandboxCommands, SandboxFiles, SandboxHandle, SandboxSessions
+from ._ops import CommandInfo, FileInfo, FileListing, ForkPage, ListEntry, MetricSample, SandboxLifetime, SandboxMetrics, WriteEntry
 
 from typing import Any, Mapping, Optional
 
 import httpx
 
 from ._account import Account
+from ._agent_permissions import AgentPermissions
 from ._api import Api, ApiArgumentError, ApiFunction, ApiNamespace
 from ._code import (
     ApiErrorInfo,
@@ -43,12 +47,13 @@ from ._builtin import BUILTIN_TEMPLATES
 from ._admin import Policy, Snapshots, Templates, Traces, Webhooks, verify_webhook_signature
 from ._compute import AgentCloud, LabHosts
 from ._objects import Objects
-from ._services import BuildHosts, Caches, ProcessInfo, ProcessLogs, ProcessStart, Sandboxes, Volumes, Workspaces
+from ._services import BuildHosts, Caches, ProcessInfo, ProcessLogs, ProcessStart, Sandboxes, Volumes, Workspaces, Workstations
 from ._transport import DEFAULT_BASE_URL, SANDSCALE_REGION_URLS, TokenSource, Transport
 from ._version import VERSION
 from .errors import (
     AccountExistsError,
     APIConnectionError,
+    ApprovalPendingError,
     AuthenticationError,
     ConfigurationError,
     ConflictError,
@@ -119,6 +124,7 @@ from .admin_models import (
     SnapshotList,
     SnapshotUsage,
     Template,
+    TemplateBuild,
     TemplateBuildStatus,
     Trace,
     TraceBox,
@@ -141,6 +147,9 @@ from .models import (
     ActivityDay,
     ConnectInfo,
     FileEntry,
+    Fork,
+    ForkChild,
+    ForkNotice,
     Lease,
     LeaseConnectInfo,
     ListResult,
@@ -148,6 +157,9 @@ from .models import (
     Pool,
     RegionPage,
     RunEnd,
+    BatchCommandResult,
+    BatchResult,
+    Notice,
     RunOutput,
     RunResult,
     Sandbox,
@@ -206,6 +218,8 @@ class Sandscale:
         #: Dependency caches; restore and save them with ``sandboxes.restore_cache`` and ``save_cache``.
         self.caches = Caches(self.transport)
         self.workspaces = Workspaces(self.transport)
+        #: Workstations: Remote Desktop into one (``remote_desktop``).
+        self.workstations = Workstations(self.transport)
         self.build_hosts = BuildHosts(self.transport, self.workspaces)
         self.snapshots = Snapshots(self.transport)
         self.templates = Templates(self.transport)
@@ -216,6 +230,8 @@ class Sandscale:
         self.lab_hosts = LabHosts(self.transport)
         self.agent_cloud = AgentCloud(self.transport)
         self.account = Account(self.transport)
+        #: AI agent connections, what each may do, and their requests waiting for the person.
+        self.agent_permissions = AgentPermissions(self.transport)
         #: Code mode tasks (``execute`` starts one).
         self.tasks = Tasks(self.transport)
         #: What a code mode script must ask a person about first.
@@ -276,10 +292,18 @@ class Sandscale:
         *,
         region: Optional[str] = None,
         idempotency_key: Optional[str] = None,
+        approval_id: Optional[str] = None,
     ) -> Any:
         """Runs any operation of the Sandscale API by its catalogue name (``operations()`` lists them with their
-        arguments), for what the typed methods do not cover. The server decides everything else."""
-        return _call(self.transport, operation, args, region=region, idempotency_key=idempotency_key)
+        arguments), for what the typed methods do not cover. The server decides everything else. ``approval_id``
+        repeats a call its person approved (an :class:`ApprovalPendingError` gave it)."""
+        return _call(self.transport, operation, args, region=region, idempotency_key=idempotency_key, approval_id=approval_id)
+
+    def regions(self) -> list[RegionInfo]:
+        """The regions the server lists (public), each with its status and API URL. A call that names no
+        region goes to the organization's home region: a ``421 wrong_region`` answer's ``region_url`` is
+        followed once and remembered (on api.sandscale.dev only Sandscale's regional APIs are followed)."""
+        return self.account.regions()
 
     def capabilities(self, *, region: Optional[str] = None) -> Capabilities:
         """What this account can do here now: the plan, its limits (vCPU, memory, concurrent boxes, time to
@@ -298,6 +322,27 @@ class Sandscale:
 
 
 __all__ = [
+    "AgentPermissions",
+    "ApprovalPendingError",
+    "AsyncCommandHandle",
+    "AsyncSandboxes",
+    "AsyncSandboxHandle",
+    "AsyncSandscale",
+    "CommandHandle",
+    "SandboxCommands",
+    "SandboxFiles",
+    "SandboxHandle",
+    "SandboxSessions",
+    "CommandInfo",
+    "FileInfo",
+    "FileListing",
+    "ForkPage",
+    "ListEntry",
+    "MetricSample",
+    "SandboxLifetime",
+    "SandboxMetrics",
+    "WriteEntry",
+
     "Api",
     "ApiArgumentError",
     "ApiErrorInfo",
@@ -339,6 +384,7 @@ __all__ = [
     "Volumes",
     "Caches",
     "Workspaces",
+    "Workstations",
     "BuildHosts",
     "Transport",
     "DEFAULT_BASE_URL",
@@ -369,12 +415,18 @@ __all__ = [
     "Pool",
     "RegionPage",
     "RunEnd",
+    "BatchCommandResult",
+    "BatchResult",
+    "Notice",
     "RunOutput",
     "RunResult",
     "Sandbox",
     "Snapshot",
     "SandboxActivity",
     "ActivityDay",
+    "Fork",
+    "ForkChild",
+    "ForkNotice",
     "SSHCertificate",
     "VaultEnvRef",
     "Volume",
@@ -432,6 +484,7 @@ __all__ = [
     "SnapshotList",
     "SnapshotUsage",
     "Template",
+    "TemplateBuild",
     "TemplateBuildStatus",
     "Trace",
     "TraceBox",

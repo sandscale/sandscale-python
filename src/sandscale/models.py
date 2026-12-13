@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Generic, Mapping, Optional, TypeVar
+from typing import Any, Generic, List, Mapping, Optional, TypeVar
 
 from .errors import SandscaleError
 
@@ -68,6 +68,8 @@ class Sandbox:
     template: Optional[str] = None
     #: The image it runs, pinned by digest; None for the workers' default image.
     image: Optional[str] = None
+    labels: Optional[dict[str, str]] = None
+    metadata: Optional[dict[str, str]] = None
 
     @classmethod
     def from_raw(cls, raw: Raw, region: Optional[str]) -> "Sandbox":
@@ -90,6 +92,8 @@ class Sandbox:
             can_resume=suspend.get("can_resume") if suspend else None,
             template=_str(raw, "template"),
             image=_str(raw, "image"),
+            labels=raw.get("labels") if isinstance(raw.get("labels"), dict) else None,
+            metadata=raw.get("metadata") if isinstance(raw.get("metadata"), dict) else None,
         )
 
 
@@ -107,6 +111,8 @@ class RunResult:
     error: Optional[str] = None
     #: True when the output callbacks received live output; False when they got it at the end.
     streamed: bool = False
+    #: What about the result needs attention (empty when nothing does); key on ``kind``.
+    notices: "list[Notice]" = field(default_factory=list)
 
 
 @dataclass
@@ -134,6 +140,198 @@ class RunEnd:
 
 
 @dataclass
+class Notice:
+    """A notice of a result (https://sandscale.dev/docs/reference/api/sandboxes, the account notices' shape): its ``id``, a
+    stable ``kind`` to key on, one ``message`` for a person, a ``severity``, and the kind's own
+    fields (``action``, ``host``, ``seconds_left``, ...) in ``fields``."""
+
+    id: str
+    kind: str
+    message: str
+    severity: str = "info"
+    command: Optional[str] = None
+    url: Optional[str] = None
+    fields: Raw = field(default_factory=dict)
+
+    @property
+    def action(self) -> Optional[str]:
+        """What to do, in one sentence."""
+        value = self.fields.get("action")
+        return value if isinstance(value, str) else None
+
+    @classmethod
+    def from_raw(cls, raw: Raw) -> "Notice":
+        rest = {k: v for k, v in raw.items() if k not in ("id", "kind", "message", "severity", "command", "url")}
+        return cls(
+            id=str(raw.get("id") or raw.get("kind") or ""),
+            kind=str(raw.get("kind") or ""),
+            message=str(raw.get("message") or ""),
+            severity=str(raw.get("severity") or "info"),
+            command=_str(raw, "command"),
+            url=_str(raw, "url"),
+            fields={k: v for k, v in raw.items() if k not in ("id", "kind", "severity", "message", "command", "url")},
+        )
+
+    @classmethod
+    def list_from_raw(cls, raw: Any) -> "list[Notice]":
+        """The notices of an answer; entries without a kind are left out."""
+        return [cls.from_raw(n) for n in raw if isinstance(n, dict) and isinstance(n.get("kind"), str)] if isinstance(raw, list) else []
+
+
+@dataclass
+class BatchCommandResult:
+    """One command of a batch (``Sandboxes.run_batch``)."""
+
+    index: int
+    run_id: str
+    #: queued, running, completed, failed, timed_out, oom_killed, killed, refused or not_started.
+    status: str
+    finished: bool = False
+    name: Optional[str] = None
+    exit_code: Optional[int] = None
+    duration_ms: int = 0
+    oom_killed: bool = False
+    timed_out: bool = False
+    output_available: bool = False
+    stdout: str = ""
+    stderr: str = ""
+    stdout_truncated: bool = False
+    stderr_truncated: bool = False
+    error: Optional[str] = None
+    reason: Optional[str] = None
+
+    @classmethod
+    def from_raw(cls, raw: Raw) -> "BatchCommandResult":
+        code = raw.get("exit_code")
+        return cls(
+            index=int(raw.get("index") or 0),
+            run_id=str(raw.get("run_id") or ""),
+            status=str(raw.get("status") or ""),
+            finished=raw.get("finished") is True,
+            name=_str(raw, "name"),
+            exit_code=code if isinstance(code, int) and not isinstance(code, bool) else None,
+            duration_ms=int(raw.get("duration_ms") or 0),
+            oom_killed=raw.get("oom_killed") is True,
+            timed_out=raw.get("timed_out") is True,
+            output_available=raw.get("output_available") is True,
+            stdout=str(raw.get("stdout") or ""),
+            stderr=str(raw.get("stderr") or ""),
+            stdout_truncated=raw.get("stdout_truncated") is True,
+            stderr_truncated=raw.get("stderr_truncated") is True,
+            error=_str(raw, "error"),
+            reason=_str(raw, "reason"),
+        )
+
+
+@dataclass
+class BatchResult:
+    """Several commands run at once in one sandbox (``Sandboxes.run_batch``, ``Sandboxes.batch``)."""
+
+    batch_id: str
+    raw: Raw
+    instance_id: str = ""
+    finished: bool = False
+    parallel: int = 0
+    total: int = 0
+    succeeded: int = 0
+    failed: int = 0
+    not_started: int = 0
+    running: int = 0
+    queued: int = 0
+    results: list[BatchCommandResult] = field(default_factory=list)
+    notices: list[Notice] = field(default_factory=list)
+
+    @classmethod
+    def from_raw(cls, raw: Raw) -> "BatchResult":
+        return cls(
+            batch_id=str(raw.get("batch_id") or ""),
+            raw=raw,
+            instance_id=str(raw.get("instance_id") or ""),
+            finished=raw.get("finished") is True,
+            parallel=int(raw.get("parallel") or 0),
+            total=int(raw.get("total") or 0),
+            succeeded=int(raw.get("succeeded") or 0),
+            failed=int(raw.get("failed") or 0),
+            not_started=int(raw.get("not_started") or 0),
+            running=int(raw.get("running") or 0),
+            queued=int(raw.get("queued") or 0),
+            results=[BatchCommandResult.from_raw(r) for r in raw.get("results") or []],
+            notices=[Notice.from_raw(n) for n in raw.get("notices") or []],
+        )
+
+
+@dataclass
+class OutputLine:
+    """One numbered line of a view (``n`` counts from 1 in its stream)."""
+
+    stream: str
+    n: int
+    text: str
+    match: bool = False
+    #: errors: the kind of error line (``go_compile``, ``python_traceback``, ...).
+    rule: Optional[str] = None
+    cut_bytes: int = 0
+
+
+@dataclass
+class OutputView:
+    """A view of a run's output (https://sandscale.dev/docs/reference/api/sandboxes)."""
+
+    kind: str
+    stream: str
+    lines: List[OutputLine]
+    total_stdout_lines: int = 0
+    total_stderr_lines: int = 0
+    #: search and errors: every match of the output, also the ones not answered.
+    match_count: Optional[int] = None
+    rules: List[str] = field(default_factory=list)
+    truncated: bool = False
+    truncated_reason: Optional[str] = None
+    #: The run is still running: its output so far.
+    partial: bool = False
+    #: A running run's start is no longer held: lines count from the oldest held line.
+    numbered_from_window: bool = False
+
+    @classmethod
+    def from_raw(cls, raw: Any) -> Optional["OutputView"]:
+        if not isinstance(raw, dict):
+            return None
+        total_lines = raw.get("total_lines")
+        totals: dict[str, Any] = total_lines if isinstance(total_lines, dict) else {}
+        count = raw.get("match_count")
+        lines = []
+        for item in raw.get("lines") or []:
+            if not isinstance(item, dict):
+                continue
+            n = item.get("n")
+            cut = item.get("cut_bytes")
+            lines.append(
+                OutputLine(
+                    stream=str(item.get("stream") or ""),
+                    n=n if isinstance(n, int) and not isinstance(n, bool) else 0,
+                    text=str(item.get("text") or ""),
+                    match=item.get("match") is True,
+                    rule=_str(item, "rule"),
+                    cut_bytes=cut if isinstance(cut, int) and not isinstance(cut, bool) else 0,
+                )
+            )
+        so, se = totals.get("stdout"), totals.get("stderr")
+        return cls(
+            kind=str(raw.get("kind") or ""),
+            stream=str(raw.get("stream") or ""),
+            lines=lines,
+            total_stdout_lines=so if isinstance(so, int) else 0,
+            total_stderr_lines=se if isinstance(se, int) else 0,
+            match_count=count if isinstance(count, int) and not isinstance(count, bool) else None,
+            rules=[str(r) for r in raw.get("rules") or []],
+            truncated=raw.get("truncated") is True,
+            truncated_reason=_str(raw, "truncated_reason"),
+            partial=raw.get("partial") is True,
+            numbered_from_window=raw.get("numbered_from_window") is True,
+        )
+
+
+@dataclass
 class RunOutput:
     """A run's kept output (``Sandboxes.run_output``)."""
 
@@ -153,6 +351,10 @@ class RunOutput:
     output_expires_at: Optional[datetime] = None
     #: ``"running"`` or ``"not_kept"`` when there is no output.
     reason: Optional[str] = None
+    #: What about the finished run needs attention (empty when nothing does).
+    notices: list[Notice] = field(default_factory=list)
+    #: The view asked for; stdout and stderr are then empty.
+    view: Optional[OutputView] = None
 
     @classmethod
     def from_raw(cls, raw: Raw) -> "RunOutput":
@@ -172,6 +374,8 @@ class RunOutput:
             error=_str(raw, "error"),
             output_expires_at=parse_time(raw.get("output_expires_at")),
             reason=_str(raw, "reason"),
+            notices=Notice.list_from_raw(raw.get("notices")),
+            view=OutputView.from_raw(raw.get("view")),
         )
 
 
@@ -564,3 +768,65 @@ class SSHCertificate:
     ssh: Raw
     valid_after: Optional[datetime] = None
     valid_before: Optional[datetime] = None
+
+
+@dataclass
+class ForkChild:
+    id: str
+    status: str
+    error: Optional[str] = None
+
+
+@dataclass
+class ForkNotice:
+    """One notice of a fork answer."""
+
+    code: str
+    message: str
+
+
+@dataclass
+class ForkPerson:
+    """The teammate a fork was for."""
+
+    user_id: str
+    label: str
+
+
+@dataclass
+class Fork:
+    """A fork of a running sandbox into N sandboxes (each child a sandbox of its own)."""
+
+    id: str
+    parent_id: str
+    status: str
+    requested: int
+    started: int
+    children: "list[ForkChild]"
+    raw: Raw
+    region: Optional[str] = None
+    created_at: Optional[datetime] = None
+    parent_stopped_ms: Optional[int] = None
+    notices: "list[ForkNotice]" = field(default_factory=list)
+    for_user: Optional[ForkPerson] = None
+
+    @classmethod
+    def from_raw(cls, raw: Raw, region: Optional[str]) -> "Fork":
+        fu = raw.get("for_user")
+        return cls(
+            id=str(raw.get("id")),
+            parent_id=str(raw.get("parent_id") or ""),
+            status=str(raw.get("status") or ""),
+            requested=int(raw.get("requested") or 0),
+            started=int(raw.get("started") or 0),
+            children=[
+                ForkChild(id=str(c.get("id")), status=str(c.get("status") or ""), error=_str(c, "error"))
+                for c in raw.get("children") or []
+            ],
+            raw=raw,
+            region=region,
+            created_at=parse_time(raw.get("created_at")),
+            parent_stopped_ms=int(raw["parent_stopped_ms"]) if isinstance(raw.get("parent_stopped_ms"), int) else None,
+            notices=[ForkNotice(code=str(n.get("code") or ""), message=str(n.get("message") or "")) for n in raw.get("notices") or []],
+            for_user=ForkPerson(user_id=str(fu.get("user_id") or ""), label=str(fu.get("label") or "")) if isinstance(fu, dict) else None,
+        )

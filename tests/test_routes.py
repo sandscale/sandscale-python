@@ -1,11 +1,12 @@
 # Copyright 2026 Neural Inverse
 # SPDX-License-Identifier: Apache-2.0
-"""The routes this SDK calls. The test fails when the server stops mounting one of them (the
-route inventory of the Keystone repository, which cmd/server's contract test proves matches the
-live router), or when the SDK calls a route not listed here."""
+"""The routes this SDK calls. The test fails when the server stops mounting one of them (checked
+only where SANDSCALE_ROUTE_INVENTORY names the server's route inventory files, colon separated;
+the source repository sets it), or when the SDK calls a route not listed here."""
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 from typing import Iterator
@@ -34,11 +35,25 @@ ROUTES = [
     "POST /api/v1/sandbox/instances/{}/prepare",
     "POST /api/v1/sandbox/instances/{}/snapshot",
     "GET /api/v1/sandbox/instances/{}/snapshots",
+    "POST /api/v1/sandbox/instances/{}/fork",
+    "GET /api/v1/sandbox/forks/{}",
     "POST /api/v1/sandbox/instances/{}/exec",
+    "POST /api/v1/sandbox/instances/{}/exec/batch",
+    "GET /api/v1/sandbox/instances/{}/exec/batch/{}",
     "GET /api/v1/sandbox/runs/{}",
     "GET /api/v1/sandbox/instances/{}/logs",
     "PUT /api/v1/sandbox/instances/{}/files",
     "GET /api/v1/sandbox/instances/{}/files",
+    "POST /api/v1/sandbox/instances/{}/timeout",
+    "GET /api/v1/sandbox/instances/{}/files/stat",
+    "DELETE /api/v1/sandbox/instances/{}/files",
+    "POST /api/v1/sandbox/instances/{}/files/rename",
+    "POST /api/v1/sandbox/instances/{}/files/mkdir",
+    "POST /api/v1/sandbox/instances/{}/project",
+    "GET /api/v1/sandbox/instances/{}/forks",
+    "GET /api/v1/sandbox/instances/{}/metrics",
+    "GET /api/v1/sandbox/instances/{}/runs",
+    "DELETE /api/v1/sandbox/runs/{}",
     "POST /api/v1/sandbox/volumes",
     "GET /api/v1/sandbox/volumes",
     "GET /api/v1/sandbox/volumes/{}",
@@ -154,20 +169,21 @@ ROUTES = [
     "DELETE /api/v1/account/api-keys/{}",
 ]
 
-INVENTORY = Path(__file__).resolve().parents[4] / "modules/access/internal/routes/testdata/routes.txt"
-#: The routes of every mux with their product line (cmd/server's contract test): it also lists
-#: routes the first inventory has not caught up with (the run trace routes).
-PRODUCT_LINE_INVENTORY = Path(__file__).resolve().parents[4] / "cmd/server/testdata/product_line_routes.txt"
+INVENTORY = [Path(p) for p in os.environ.get("SANDSCALE_ROUTE_INVENTORY", "").split(":") if p]
+_MOUNTED = re.compile(r"^(?:\S+ )?((?:GET|POST|PUT|PATCH|DELETE) /\S*)")
 
 
-@pytest.mark.skipif(not INVENTORY.exists(), reason="the route inventory is only in the Keystone repository")
+@pytest.mark.skipif(
+    not INVENTORY or not all(p.exists() for p in INVENTORY),
+    reason="SANDSCALE_ROUTE_INVENTORY names no route inventory",
+)
 def test_server_mounts_every_route() -> None:
-    mounted = {re.sub(r"\{[^}/]*\}", "{}", line.strip()) for line in INVENTORY.read_text().splitlines() if line.strip()}
-    if PRODUCT_LINE_INVENTORY.exists():
-        for line in PRODUCT_LINE_INVENTORY.read_text().splitlines():
-            parts = line.split("\t")[0].split(" ")
-            if len(parts) == 3:
-                mounted.add(re.sub(r"\{[^}/]*\}", "{}", f"{parts[1]} {parts[2]}"))
+    mounted: set[str] = set()
+    for path in INVENTORY:
+        for line in path.read_text().splitlines():
+            m = _MOUNTED.match(line)
+            if m:
+                mounted.add(re.sub(r"\{[^}/]*\}", "{}", m.group(1)))
     missing = [r for r in ROUTES if r not in mounted]
     assert missing == [], f"routes the SDK calls that the server no longer mounts: {missing}"
 
@@ -208,6 +224,9 @@ def api() -> Iterator[MockServer]:
                 reply.json(202, {"run_id": "r", "status": "queued"})
             elif route == "GET /api/v1/sandbox/runs/{}":
                 reply.json(200, {"id": "r", "status": "succeeded", "exit_code": 0})
+            elif route.endswith("/fork") or "/forks/" in route:
+                reply.json(201 if route.endswith("/fork") else 200, {"id": "f", "parent_id": "x", "status": "done",
+                           "requested": 1, "started": 1, "children": [{"id": "c", "status": "running"}]})
             elif route.endswith("/snapshots"):
                 reply.json(200, {"snapshots": []})
             elif route.endswith("/instances") and method == "GET":
@@ -258,7 +277,13 @@ def test_sdk_calls_exactly_the_listed_routes(api: MockServer) -> None:
     s.prepare("x")
     s.snapshot("x")
     s.list_snapshots("x")
+    fork = s.fork("x", 1, vault_env=[{"name": "A", "path": "secret/data/a", "field": "v"}])
+    assert fork.children[0].id == "c"
+    s.fork("x", 1, for_user="bob@example.com", copy_acknowledged=True)
+    s.get_fork("f")
     s.run("x", ["true"])
+    s.run_batch("x", [["true"]])
+    s.batch("x", "y")
     s.run("x", ["true"], on_stdout=lambda _d: None)
     list(s.logs("x", "r"))
     s.write_file("x", "/workspace/a", "a")
@@ -387,5 +412,17 @@ def test_sdk_calls_exactly_the_listed_routes(api: MockServer) -> None:
     a.create_api_key(name="n", expires_at="2027-01-01T00:00:00Z")
     a.rotate_api_key("k")
     a.delete_api_key("k")
+    s.set_timeout("x", 60)
+    s.stat("x", "/workspace/a")
+    s.remove("x", "/workspace/a", recursive=True)
+    s.rename("x", "/workspace/a", "/workspace/b")
+    s.make_dir("x", "/workspace/d")
+    s.list_tree("x", "/workspace", depth=2)
+    s.write_files("x", [("a.txt", "a")])
+    s.list_forks("x")
+    s.metrics("x")
+    s.list_commands("x")
+    s.cancel_run("r")
+    s.start_command("x", ["true"]).wait()
     called = {re.sub(r"/orgs/[^/]+", "/orgs/{}", r.route) for r in api.requests}
     assert sorted(called) == sorted(ROUTES)

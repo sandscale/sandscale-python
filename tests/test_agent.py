@@ -51,6 +51,9 @@ def test_capabilities_merge_the_server_answers_and_take_the_reset_from_the_serve
         "period": {"starts_at": "2026-11-07T00:00:00Z", "resets_at": "2026-12-07T00:00:00Z"},
     })
     api.json("GET", "/api/v1/regions", 200, {"regions": [{"id": "us1", "status": "live"}, {"id": "eu1", "status": "live"}]})
+    api.json("GET", "/api/v1/workstations/launch-options", 200, {
+        "can_create": True, "limits": {"max_workstations": 10, "used": 3, "max_vcpu": 16, "disk_gb": 50, "max_awake_hours": 24, "max_idle_minutes": 480},
+    })
     c = make(api).capabilities()
     assert (c.plan.code, c.plan.name, c.plan.upgradable) == ("pro", "Pro", True)
     assert (c.limits.max_vcpu_per_box, c.limits.max_mem_mb, c.limits.max_concurrent_boxes, c.limits.running_boxes) == (4, 8192, 5, 1)
@@ -61,6 +64,22 @@ def test_capabilities_merge_the_server_answers_and_take_the_reset_from_the_serve
     assert (u.available, u.vcpu_hours_used, u.vcpu_hours_included, u.vcpu_hours_remaining) == (True, 10, 200, 190)
     assert (u.resets_at, u.window_start) == ("2026-12-07T00:00:00Z", "2026-11-07T00:00:00Z")
     assert [r.id for r in c.regions] == ["us1", "eu1"]
+    w = c.workstations
+    assert w is not None and (w.available, w.used, w.max, w.max_vcpu, w.disk_gb, w.max_awake_hours, w.max_idle_minutes, w.can_create) == (
+        True, 3, 10, 16, 50, 24, 480, True)
+
+
+def test_capabilities_report_the_workstation_refusal(api: MockServer) -> None:
+    api.json("GET", "/api/v1/sandbox/launch-options", 200, {"templates": []})
+    api.json("GET", "/api/v1/sandbox/quota", 200, {"plan": "max"})
+    api.json("GET", "/api/v1/sandscale/usage", 200, {})
+    api.json("GET", "/api/v1/workstations/launch-options", 200, {
+        "can_create": False, "refusal": {"code": "workstation_limit", "message": "The organization has 10 of 10 workstations."},
+        "limits": {"max_workstations": -1, "used": 10, "max_vcpu": 16, "disk_gb": 50, "max_awake_hours": 24, "max_idle_minutes": 480},
+    })
+    w = make(api).capabilities().workstations
+    assert w is not None and (w.max, w.can_create) == ("unlimited", False)
+    assert w.cannot_create == {"code": "workstation_limit", "reason": "The organization has 10 of 10 workstations."}
 
 
 def test_capabilities_report_usage_unavailable_without_billing_read(api: MockServer) -> None:
@@ -71,6 +90,7 @@ def test_capabilities_report_usage_unavailable_without_billing_read(api: MockSer
     assert (c.usage.available, c.usage.code, c.usage.reason) == (False, "forbidden", "billing:read is required")
     assert c.cannot_start == {"code": "quota_exceeded", "reason": "full"}
     assert c.regions == []
+    assert c.workstations is not None and c.workstations.available is False
 
 
 def test_create_with_a_key_sends_it_and_retries(api: MockServer) -> None:
@@ -131,6 +151,7 @@ def test_background_processes_run_the_scripts(api: MockServer) -> None:
     assert (rest.text, rest.next_offset) == ("second\n", 13)
     mine = [p for p in box.list_processes("sb-1") if p.process_id == pid]
     assert len(mine) == 1 and (mine[0].state, mine[0].exit_code) == ("exited", 3)
+    assert mine[0].last_line == "second" and mine[0].pid and mine[0].duration_seconds is not None
 
     sleeper = box.start_process("sb-1", "sleep 300").process_id
     assert box.process_logs("sb-1", sleeper).state == "running"
