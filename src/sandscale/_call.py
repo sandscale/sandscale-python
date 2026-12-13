@@ -25,6 +25,7 @@ def call(
     *,
     region: Optional[str] = None,
     idempotency_key: Optional[str] = None,
+    approval_id: Optional[str] = None,
 ) -> Any:
     """Runs one operation by its catalogue name. The request is built from the generated operation table; the
     server decides everything else, so a call the plan or the permissions do not allow is refused with the
@@ -77,4 +78,4 @@ def call(
     payload = whole if whole is not None else body
     if payload is None and write and op["method"] != "DELETE":
         payload = {}
-    return t.request(op["method"], path, region=region, query=query, json_body=payload, idempotency_key=idempotency_key)
+    return t.request(op["method"], path, region=region, query=query, json_body=payload, idempotency_key=idempotency_key, approval_id=approval_id)

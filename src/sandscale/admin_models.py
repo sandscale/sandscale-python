@@ -281,6 +281,31 @@ class TemplateBuildStatus:
     #: ``building``, ``ready`` or ``failed``.
     status: str
     progress_percent: int = 0
+    #: The newest build of a template built from a Dockerfile.
+    build: Optional["TemplateBuild"] = None
+    #: Why the build failed.
+    error: Optional[str] = None
+
+
+@dataclass
+class TemplateBuild:
+    """One build of a template from a Dockerfile (``templates.build``)."""
+
+    id: str
+    template_id: str
+    #: ``queued``, ``building``, ``exporting``, ``verifying``, ``succeeded`` or ``failed``.
+    status: str
+    failure_code: Optional[str] = None
+    failure_message: Optional[str] = None
+    image_sha256: Optional[str] = None
+    image_bytes: Optional[int] = None
+
+    @classmethod
+    def from_raw(cls, raw: Mapping[str, Any]) -> "TemplateBuild":
+        return cls(id=str(raw.get("id") or ""), template_id=str(raw.get("template_id") or ""),
+                   status=str(raw.get("status") or ""), failure_code=raw.get("failure_code"),
+                   failure_message=raw.get("failure_message"), image_sha256=raw.get("image_sha256"),
+                   image_bytes=raw.get("image_bytes"))
 
 
 @dataclass(kw_only=True)
@@ -838,10 +863,16 @@ class AccessKey:
 
 @dataclass
 class CreatedAccessKey:
-    """An access key as created. ``secret_access_key`` is shown once: not in ``repr``."""
+    """An access key as created. ``secret_access_key`` is shown once: not in ``repr``.
+
+    ``ready``: the storage nodes hold the key, so it signs requests now. The server waits up to
+    about 15 seconds for that before answering; ``False`` only when a node did not pick it up in
+    time.
+    """
 
     access_key: AccessKey
     secret_access_key: str = field(default="", repr=False, compare=False)
+    ready: bool = False
 
 
 @dataclass(kw_only=True)
@@ -1206,8 +1237,10 @@ class PlanOffer:
     object_storage_gb: int = 0
     overage_allowed: bool = False
     overage_minor_per_vcpu_hour: int = 0
-    #: What a box's network is: ``allowlist`` (Free) or ``open``.
+    #: What a box's network is now: ``allowlist`` or ``open`` (``allowlist`` while the deployment does not offer open web).
     network_mode: str = ""
+    #: Why ``network_mode`` is the allowlist on a plan with open network; empty otherwise.
+    network_note: str = ""
     #: What a vCPU is: ``shared`` (a fair share on a busy host, never above the box's own) or ``dedicated``.
     vcpu_kind: str = ""
     #: A new paid subscription starts with overage on and this customer spend cap (dollars per period; 0: none).
@@ -1251,6 +1284,7 @@ class PlanOffer:
             overage_allowed=_b(raw, "overage_allowed"),
             overage_minor_per_vcpu_hour=_i(raw, "overage_minor_per_vcpu_hour"),
             network_mode=str(raw.get("network_mode") or ""),
+            network_note=str(raw.get("network_note") or ""),
             vcpu_kind=str(raw.get("vcpu_kind") or ""),
             overage_default_on=_b(raw, "overage_default_on"),
             default_spend_cap_usd=_i(raw, "default_spend_cap_usd"),
@@ -1445,8 +1479,8 @@ class PeriodUsage:
 
 @dataclass(kw_only=True)
 class RampUsage:
-    """The new-account ramp of the Free plan. ``lift_with`` are the signals that lift it now
-    (``github_account``, ``card``, ``operator_approval``); empty when it is not active."""
+    """The new-account ramp of the Free plan. ``lift_with`` is what is offered to lift it now:
+    ``github_account`` only, a GitHub account older than ``github_min_age_days``; empty when it is not active."""
 
     active: bool = False
     ends_at: Optional[datetime] = None
@@ -1454,6 +1488,7 @@ class RampUsage:
     daily_vcpu_seconds: int = 0
     trust_signals: list[str] = field(default_factory=list)
     lift_with: list[str] = field(default_factory=list)
+    github_min_age_days: Optional[int] = None
 
     @classmethod
     def from_raw(cls, raw: Raw) -> "RampUsage":
@@ -1464,6 +1499,7 @@ class RampUsage:
             daily_vcpu_seconds=_i(raw, "daily_vcpu_seconds"),
             trust_signals=_l(raw, "trust_signals"),
             lift_with=_l(raw, "lift_with"),
+            github_min_age_days=_i(raw, "github_min_age_days") or None,
         )
 
 

@@ -35,6 +35,7 @@ class SandscaleError(Exception):
         request_id: Optional[str] = None,
         details: Any = None,
         region: Optional[str] = None,
+        region_url: Optional[str] = None,
         retry_after: float = 0.0,
     ) -> None:
         super().__init__(message)
@@ -49,6 +50,8 @@ class SandscaleError(Exception):
         self.details = details
         #: The region the server names in the answer (``wrong_region`` answers carry it).
         self.region = region
+        #: The API origin of that region (``region_url`` of a ``wrong_region`` answer), when sent.
+        self.region_url = region_url
         #: Seconds the server asked to wait (Retry-After); 0 when it did not say.
         self.retry_after = retry_after
 
@@ -141,8 +144,11 @@ class FairUseLimit:
     resets_at: Optional[datetime] = None
     #: When the new-account ramp ends by itself.
     ramp_ends_at: Optional[datetime] = None
-    #: Trust signals that lift the ramp now: ``github_account``, ``card``, ``operator_approval``.
+    #: What is offered to lift the new-account limit now: ``github_account`` only, a GitHub account
+    #: older than ``lift_github_min_age_days`` linked by the person.
     lift: tuple[str, ...] = field(default_factory=tuple)
+    #: How old the linked GitHub account must be, in days.
+    lift_github_min_age_days: Optional[int] = None
 
     @classmethod
     def from_raw(cls, raw: Optional[Mapping[str, Any]]) -> "FairUseLimit":
@@ -159,6 +165,7 @@ class FairUseLimit:
             resets_at=_when(r.get("resets_at")),
             ramp_ends_at=_when(r.get("ramp_ends_at")),
             lift=tuple(x for x in lift if isinstance(x, str)) if isinstance(lift, list) else (),
+            lift_github_min_age_days=_n(r.get("lift_github_min_age_days")),
         )
 
 
@@ -188,8 +195,9 @@ class FreeMonthlyLimitError(_FreeLimit):
 
 
 class FreeNewAccountLimitError(_FreeLimit):
-    """429 ``free_new_account_limit``: a new account's boxes or daily vCPU-hours are capped. ``lift`` names the
-    trust signals that lift it now, ``ramp_ends_at`` is when it ends by itself, ``retry_at`` is set for the daily cap."""
+    """429 ``free_new_account_limit``: a new account's boxes or daily vCPU-hours are capped. ``lift`` names what
+    lifts it now: linking a GitHub account older than ``fair_use.lift_github_min_age_days`` days, the only way
+    offered; ``ramp_ends_at`` is when it ends by itself, ``retry_at`` is set for the daily cap."""
 
     @property
     def lift(self) -> tuple[str, ...]:
@@ -374,6 +382,9 @@ def parse_error(status: int, reason: str, text: str, headers: Mapping[str, str])
         region = err.get("region") or body.get("region") or body.get("home_region")
         if isinstance(region, str):
             extra["region"] = region
+        region_url = err.get("region_url") or body.get("region_url")
+        if isinstance(region_url, str) and region_url:
+            extra["region_url"] = region_url
     extra.setdefault("request_id", headers.get("X-Request-ID"))
     extra["retry_after"] = retry_after_seconds(headers.get("Retry-After"))
     return error_for(status, code, message, **extra)
@@ -392,3 +403,47 @@ def retry_after_seconds(value: Optional[str], now: Optional[float] = None) -> fl
     except (TypeError, ValueError):
         return 0.0
     return max(0.0, at - (time.time() if now is None else now))
+
+
+class ApprovalPendingError(SandscaleError):
+    """The call waits for its person's approval (202 ``approval_pending``): an AI agent's
+    permission set did not allow it, so nothing ran.
+    The person approves or denies it in the Sandscale console; once approved, repeat the same call
+    with ``approval_id`` within 15 minutes and it runs once."""
+
+    def __init__(self, message: str, approval_id: str, *, console_url: Optional[str] = None, poll: Optional[str] = None, reason: Optional[str] = None) -> None:
+        super().__init__(202, "approval_pending", message)
+        #: The approval to repeat the call with.
+        self.approval_id = approval_id
+        #: The console page where the person decides it.
+        self.console_url = console_url
+        #: Where to read the approval (GET).
+        self.poll = poll
+        #: Why it waits.
+        self.reason = reason
+
+
+def approval_pending(text: str) -> Optional[ApprovalPendingError]:
+    """The gate's held answer as an error (None for any other 202 body)."""
+    try:
+        body = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(body, dict) or body.get("code") != "approval_pending" or body.get("decided_by") != "agent_permissions":
+        return None
+    err = body.get("error")
+    e: dict[str, Any] = err if isinstance(err, dict) else {}
+
+    def s(v: Any) -> Optional[str]:
+        return v if isinstance(v, str) and v else None
+
+    approval_id = s(e.get("approval_id"))
+    if approval_id is None:
+        return None
+    return ApprovalPendingError(
+        s(e.get("message")) or "the call waits for the person's approval; nothing ran",
+        approval_id,
+        console_url=s(e.get("console_url")),
+        poll=s(e.get("poll")),
+        reason=s(e.get("reason")),
+    )

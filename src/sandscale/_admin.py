@@ -18,6 +18,7 @@ from .admin_models import (
     SnapshotList,
     SnapshotUsage,
     Template,
+    TemplateBuild,
     TemplateBuildStatus,
     Trace,
     TraceExport,
@@ -115,7 +116,75 @@ class Templates:
 
     def build_status(self, template_id: str, *, region: Optional[str] = None) -> TemplateBuildStatus:
         raw = self._t.request("GET", f"/api/v1/sandbox/templates/{seg(template_id)}/build-status", region=region)
-        return TemplateBuildStatus(status=str(raw.get("status") or ""), progress_percent=int(raw.get("progress_percent") or 0))
+        build = raw.get("build")
+        return TemplateBuildStatus(status=str(raw.get("status") or ""), progress_percent=int(raw.get("progress_percent") or 0),
+                                   build=TemplateBuild.from_raw(build) if isinstance(build, dict) else None,
+                                   error=raw.get("error") if isinstance(raw.get("error"), str) else None)
+
+    def build(
+        self,
+        *,
+        name: str,
+        dockerfile: str,
+        context: Optional[bytes] = None,
+        build_args: Optional[Mapping[str, str]] = None,
+        version: Optional[str] = None,
+        disk_mb: Optional[int] = None,
+        memory_mb: Optional[int] = None,
+        cpu_count: Optional[int] = None,
+        region: Optional[str] = None,
+    ) -> "tuple[Template, TemplateBuild]":
+        """Builds a template from a Dockerfile and an optional build context (a gzip tar archive)
+        in an isolated builder sandbox of the organization; returns at once with the template
+        (status ``building``) and its build. Follow it with ``build_status``, ``build_logs`` or
+        ``wait_for_build``."""
+        import json
+        import secrets as _secrets
+
+        boundary = "sandscale-" + _secrets.token_hex(16)
+        parts: list[bytes] = []
+
+        def field(n: str, value: Union[str, bytes], filename: Optional[str] = None) -> None:
+            head = f'--{boundary}\r\nContent-Disposition: form-data; name="{n}"'
+            if filename:
+                head += f'; filename="{filename}"\r\nContent-Type: application/octet-stream'
+            parts.append((head + "\r\n\r\n").encode())
+            parts.append(value.encode() if isinstance(value, str) else value)
+            parts.append(b"\r\n")
+
+        field("name", name)
+        if version is not None:
+            field("version", version)
+        if build_args is not None:
+            field("build_args", json.dumps(dict(build_args)))
+        for k, v in (("disk_size_mb", disk_mb), ("mem_size_mb", memory_mb), ("cpu_count", cpu_count)):
+            if v is not None:
+                field(k, str(v))
+        field("dockerfile", dockerfile.encode(), "Dockerfile")
+        if context is not None:
+            field("context", context, "context.tar.gz")
+        parts.append(f"--{boundary}--\r\n".encode())
+        data = self._t.request_raw("POST", "/api/v1/sandbox/templates", region=region, body=b"".join(parts),
+                                   timeout=600, content_type=f"multipart/form-data; boundary={boundary}",
+                                   accept="application/json")
+        raw = json.loads(data or b"{}")
+        return (Template.from_raw(raw.get("template") or {}, self._t.region_of(region)),
+                TemplateBuild.from_raw(raw.get("build") or {}))
+
+    def build_logs(self, template_id: str, *, region: Optional[str] = None) -> "tuple[TemplateBuild, str]":
+        """The newest build's log (through the organization's DLP rules)."""
+        raw = self._t.request("GET", f"/api/v1/sandbox/templates/{seg(template_id)}/build-logs", region=region)
+        return TemplateBuild.from_raw(raw.get("build") or {}), str(raw.get("log") or "")
+
+    def wait_for_build(self, template_id: str, *, timeout: float = 3600, interval: float = 2.0,
+                       region: Optional[str] = None) -> TemplateBuildStatus:
+        """Waits until the template's build ends and returns its last status (ready or failed)."""
+        deadline = time.monotonic() + timeout
+        while True:
+            st = self.build_status(template_id, region=region)
+            if st.status != "building" or time.monotonic() > deadline:
+                return st
+            time.sleep(interval)
 
 
 class Policy:

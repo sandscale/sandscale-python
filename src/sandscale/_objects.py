@@ -160,7 +160,11 @@ class Objects:
         )
         raw = self._call("CreateAccessKey", body, region)
         key = AccessKey.from_raw(raw.get("AccessKey") or {}, self._t.region_of(region))
-        return CreatedAccessKey(access_key=key, secret_access_key=str(raw.get("SecretAccessKey") or ""))
+        return CreatedAccessKey(
+            access_key=key,
+            secret_access_key=str(raw.get("SecretAccessKey") or ""),
+            ready=raw.get("Ready") is True,
+        )
 
     def list_access_keys(self, *, all: bool = False, region: Optional[str] = None) -> list[AccessKey]:  # noqa: A002
         raw = self._call("ListAccessKeys", {"All": True} if all else {}, region)

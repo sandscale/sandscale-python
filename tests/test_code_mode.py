@@ -26,7 +26,7 @@ from .mock_server import MockServer, Recorded, Reply, error_body
 
 ORG = "org-1"
 
-#: The code mode routes (docs/architecture/sandscale-code-mode-contract.md). Not in test_routes.py's
+#: The code mode routes. Not in test_routes.py's
 #: ROUTES until the server mounts them.
 CODE_ROUTES = [
     "POST /api/v1/sandbox/code/tasks",

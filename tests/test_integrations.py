@@ -17,6 +17,7 @@ import pytest
 from sandscale import Sandscale
 
 from .mock_server import MockServer, Recorded, Reply, error_body
+from sandscale._services import shell_command
 
 ORG = "00000000-0000-4000-8000-000000000001"
 BOX = {"id": "sb-1", "status": "running", "cpu_count": 2, "mem_mb": 2048}
@@ -74,7 +75,7 @@ def test_langchain_backend_execute_and_files(api: MockServer) -> None:
         res = sb.execute("make test", timeout=30)
         assert (res.output, res.exit_code, res.truncated) == ("out\nerr", 2, False)
         exec_req = next(r for r in api.requests if r.route.endswith("/exec"))
-        assert exec_req.json() == {"command": ["sh", "-c", "make test"], "timeout_sec": 30, "workdir": "/workspace"}
+        assert exec_req.json() == {"command": shell_command("make test"), "timeout_sec": 30, "workdir": "/workspace"}
 
         up = sb.upload_files([("/workspace/notes.txt", b"hi"), ("/workspace/a/b.bin", b"\x00\x01"), ("rel.txt", b"x")])
         assert [(u.path, u.error) for u in up] == [("/workspace/notes.txt", None), ("/workspace/a/b.bin", None), ("rel.txt", "invalid_path")]

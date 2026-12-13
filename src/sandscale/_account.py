@@ -93,7 +93,7 @@ class Account:
         return Usage.from_raw(self._t.request("GET", "/api/v1/sandscale/usage", region=region))
 
     def identity(self, *, region: Optional[str] = None) -> Identity:
-        """What your login linked: a GitHub account and a verified card lift the new-account ramp."""
+        """What your login linked: a GitHub account old enough lifts the new-account ramp."""
         return Identity.from_raw(self._t.request("GET", "/api/v1/sandscale/identity", region=region))
 
     def github_start(self, *, region: Optional[str] = None) -> GithubLinkStart:
