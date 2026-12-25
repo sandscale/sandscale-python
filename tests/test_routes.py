@@ -27,6 +27,10 @@ ROUTES = [
     "POST /api/v1/sandbox/instances",
     "GET /api/v1/sandbox/instances",
     "GET /api/v1/sandbox/activity",
+    "GET /api/v1/sandbox/compute-activity",
+    "GET /api/v1/sandbox/instances/{}/network",
+    "POST /api/v1/sandbox/instances/{}/network/hosts",
+    "DELETE /api/v1/sandbox/instances/{}/network/hosts/{}",
     "GET /api/v1/sandbox/instances/{}",
     "DELETE /api/v1/sandbox/instances/{}",
     "POST /api/v1/sandbox/instances/{}/pause",
@@ -36,6 +40,18 @@ ROUTES = [
     "POST /api/v1/sandbox/instances/{}/snapshot",
     "GET /api/v1/sandbox/instances/{}/snapshots",
     "POST /api/v1/sandbox/instances/{}/fork",
+    "POST /api/v1/sandbox/instances/{}/private-network",
+    "DELETE /api/v1/sandbox/instances/{}/private-network",
+    "GET /api/v1/sandbox/instances/{}/services",
+    "PUT /api/v1/sandbox/instances/{}/services",
+    "GET /api/v1/sandbox/private-networks",
+    "GET /api/v1/sandbox/private-networks/{}",
+    "POST /api/v1/sandbox/private-networks/{}/kill",
+    "DELETE /api/v1/sandbox/private-networks/{}/kill",
+    "POST /api/v1/sandbox/private-networks:kill-all",
+    "DELETE /api/v1/sandbox/private-networks:kill-all",
+    "GET /api/v1/sandbox/policy/private-network",
+    "PUT /api/v1/sandbox/policy/private-network",
     "GET /api/v1/sandbox/forks/{}",
     "POST /api/v1/sandbox/instances/{}/exec",
     "POST /api/v1/sandbox/instances/{}/exec/batch",
@@ -56,6 +72,9 @@ ROUTES = [
     "DELETE /api/v1/sandbox/runs/{}",
     "POST /api/v1/sandbox/volumes",
     "GET /api/v1/sandbox/volumes",
+    "GET /api/v1/sandbox/integrations/discord/connections",
+    "GET /api/v1/sandbox/integrations/discord/guilds/{}/channels",
+    "POST /api/v1/sandbox/integrations/discord/messages",
     "GET /api/v1/sandbox/volumes/{}",
     "DELETE /api/v1/sandbox/volumes/{}",
     "POST /api/v1/sandbox/instances/{}/volumes",
@@ -155,6 +174,8 @@ ROUTES = [
     "GET /api/v1/orgs/{}/build/leads/{}/tasks/{}",
     "POST /api/v1/orgs/{}/build/leads/{}/tasks/{}/stop",
     "GET /api/v1/orgs/{}/sandscale/billing",
+    "GET /api/v1/orgs/{}/sandscale/billing/open-source-program",
+    "GET /api/v1/orgs/{}/sandscale/billing/holiday-boost",
     "POST /api/v1/orgs/{}/sandscale/billing/plan",
     "PUT /api/v1/orgs/{}/sandscale/billing/overage",
     "DELETE /api/v1/orgs/{}/sandscale/billing/plan/pending",
@@ -167,6 +188,30 @@ ROUTES = [
     "POST /api/v1/account/api-keys",
     "POST /api/v1/account/api-keys/{}/rotate",
     "DELETE /api/v1/account/api-keys/{}",
+    "GET /api/v1/network/overview",
+    "GET /api/v1/network/effective",
+    "POST /api/v1/network/check",
+    "GET /api/v1/network/presets",
+    "GET /api/v1/network/boxes/{}/{}",
+    "POST /api/v1/network/boxes/{}/{}/check",
+    "GET /api/v1/network/agent-hosts",
+    "GET /api/v1/network/traffic",
+    "GET /api/v1/network/people",
+    "GET /api/v1/me/network-defaults",
+    "PUT /api/v1/me/network-defaults/{}",
+    "DELETE /api/v1/me/network-defaults/{}",
+    "GET /api/v1/network/settings",
+    "PUT /api/v1/network/settings/org",
+    "DELETE /api/v1/network/settings/org",
+    "PUT /api/v1/network/settings/services/{}",
+    "DELETE /api/v1/network/settings/services/{}",
+    "PUT /api/v1/network/settings/projects/{}",
+    "DELETE /api/v1/network/settings/projects/{}",
+    "PUT /api/v1/network/settings/teams/{}",
+    "DELETE /api/v1/network/settings/teams/{}",
+    "PUT /api/v1/network/settings/people/{}",
+    "DELETE /api/v1/network/settings/people/{}",
+    "PUT /api/v1/orgs/{}/workspaces/{}/network",
 ]
 
 INVENTORY = [Path(p) for p in os.environ.get("SANDSCALE_ROUTE_INVENTORY", "").split(":") if p]
@@ -269,6 +314,10 @@ def test_sdk_calls_exactly_the_listed_routes(api: MockServer) -> None:
     s.create(region="us")
     s.list()
     s.activity()
+    s.compute_activity()
+    s.network("x")
+    s.add_hosts("x", ["huggingface.co"])
+    s.remove_host("x", "huggingface.co")
     s.get("x")
     s.stop("x")
     s.pause("x")
@@ -281,6 +330,18 @@ def test_sdk_calls_exactly_the_listed_routes(api: MockServer) -> None:
     assert fork.children[0].id == "c"
     s.fork("x", 1, for_user="bob@example.com", copy_acknowledged=True)
     s.get_fork("f")
+    s.join_private_network("x")
+    s.leave_private_network("x")
+    s.services("x")
+    s.set_services("x", [{"name": "db", "port": 5432}])
+    c.private_networks.list()
+    c.private_networks.get("u:me")
+    c.private_networks.kill("u:me")
+    c.private_networks.lift("u:me")
+    c.private_networks.kill_all()
+    c.private_networks.lift_all()
+    c.private_networks.get_policy()
+    c.private_networks.set_policy("off")
     s.run("x", ["true"])
     s.run_batch("x", [["true"]])
     s.batch("x", "y")
@@ -399,6 +460,8 @@ def test_sdk_calls_exactly_the_listed_routes(api: MockServer) -> None:
     c.agent_cloud.cancel_task("t")
     a = c.account
     a.billing()
+    a.open_source_program()
+    a.holiday_boost()
     a.change_plan(plan="pro")
     a.set_overage(True)
     a.cancel_pending_plan_change()
@@ -424,5 +487,28 @@ def test_sdk_calls_exactly_the_listed_routes(api: MockServer) -> None:
     s.list_commands("x")
     s.cancel_run("r")
     s.start_command("x", ["true"]).wait()
+    n = c.network
+    n.overview()
+    n.effective(service="workspaces")
+    n.check("pypi.org", 443)
+    n.presets()
+    n.box("sandbox", "x")
+    n.box_check("workspace", "w", "pypi.org")
+    n.agent_hosts(box_kind="sandbox", box_id="x")
+    n.traffic(group_by="host")
+    n.people()
+    n.defaults.get()
+    n.defaults.set("sandboxes", "none")
+    n.defaults.clear("sandboxes")
+    n.settings.get()
+    n.settings.set("org", "allowlist")
+    n.settings.clear("org")
+    for level, scope in (("service", "workstations"), ("project", "p"), ("team", "t"), ("person", "u")):
+        n.settings.set(level, "none", scope=scope)
+        n.settings.clear(level, scope=scope)
+    n.open_workspace("w")
+    s.discord_connections()
+    s.discord_channels("1200000000000000001")
+    s.post_discord_message("1200000000000000001", "1300000000000000001", "done")
     called = {re.sub(r"/orgs/[^/]+", "/orgs/{}", r.route) for r in api.requests}
     assert sorted(called) == sorted(ROUTES)

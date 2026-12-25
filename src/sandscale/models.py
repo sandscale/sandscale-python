@@ -70,6 +70,14 @@ class Sandbox:
     image: Optional[str] = None
     labels: Optional[dict[str, str]] = None
     metadata: Optional[dict[str, str]] = None
+    #: In a start's answer, how the sandbox came to be: ``warm`` when one started ahead for this
+    #: organization was handed over, ``cold`` when it was booted for this call.
+    start: Optional[str] = None
+    #: In a start's answer, the checkout of a start that named ``repo``.
+    repo: Optional["RepoCheckout"] = None
+    #: The snapshot restore of a box whose ``status`` is ``restoring`` (started from a snapshot,
+    #: /workspace not restored yet: commands wait for it).
+    restore: Optional["SandboxRestore"] = None
 
     @classmethod
     def from_raw(cls, raw: Raw, region: Optional[str]) -> "Sandbox":
@@ -78,7 +86,7 @@ class Sandbox:
             id=str(raw.get("id")),
             status=str(raw.get("status") or ""),
             raw=raw,
-            region=region,
+            region=_str(raw, "region") or region,
             name=_str(raw, "name"),
             template_id=_str(raw, "template_id"),
             cpu_count=raw.get("cpu_count"),
@@ -94,6 +102,153 @@ class Sandbox:
             image=_str(raw, "image"),
             labels=raw.get("labels") if isinstance(raw.get("labels"), dict) else None,
             metadata=raw.get("metadata") if isinstance(raw.get("metadata"), dict) else None,
+            start=raw.get("start") if raw.get("start") in ("warm", "cold") else None,
+            repo=RepoCheckout.from_raw(raw["repo"]) if isinstance(raw.get("repo"), dict) else None,
+            restore=SandboxRestore.from_raw(raw["restore"]) if isinstance(raw.get("restore"), dict) else None,
+        )
+
+
+@dataclass
+class BatchStart:
+    """One box of a batch from a snapshot: ``state`` is ``started`` (with ``sandbox_id``) or
+    ``failed`` (with ``error_code``, why the server refused it: ``plan_limit``,
+    ``cell_capacity``, ...)."""
+
+    #: The start's id (a queue entry), never a sandbox's.
+    start_id: str
+    state: str
+    raw: Raw
+    sandbox_id: Optional[str] = None
+    error_code: Optional[str] = None
+    error_message: Optional[str] = None
+    #: ``warm`` or ``cold`` when the server reports how the box started.
+    start: Optional[str] = None
+
+    @classmethod
+    def from_raw(cls, raw: Raw) -> "BatchStart":
+        return cls(
+            start_id=str(raw.get("start_id") or raw.get("id") or ""),
+            state=str(raw.get("state") or ""),
+            raw=raw,
+            sandbox_id=_str(raw, "sandbox_id") or _str(raw, "instance_id"),
+            error_code=_str(raw, "error_code"),
+            error_message=_str(raw, "error_message"),
+            start=_str(raw, "start"),
+        )
+
+
+@dataclass
+class SnapshotBatch:
+    """The answer of a batch from a snapshot (``sandboxes.create_many``): every box in the
+    batch's order, started or failed; nothing of it waits in the queue."""
+
+    batch_id: str
+    count: int
+    depth: int
+    snapshot_id: str
+    started: int
+    failed: int
+    starts: list[BatchStart]
+    raw: Raw
+    region: Optional[str] = None
+    #: Starts still dispatching when the answer was given (0 once complete).
+    starting: int = 0
+    #: False when the batch was still starting boxes when it answered (``wait=False``).
+    complete: bool = True
+
+    @property
+    def sandbox_ids(self) -> list[str]:
+        """The sandboxes the batch started, in its order."""
+        return [s.sandbox_id for s in self.starts if s.state == "started" and s.sandbox_id]
+
+    @classmethod
+    def from_raw(cls, raw: Raw, region: Optional[str]) -> "SnapshotBatch":
+        starts = [BatchStart.from_raw(s) for s in raw.get("starts") or [] if isinstance(s, dict)]
+        return cls(
+            batch_id=str(raw.get("batch_id") or ""),
+            count=int(raw.get("count") or len(starts)),
+            depth=int(raw.get("depth") or 0),
+            snapshot_id=str(raw.get("snapshot_id") or ""),
+            started=int(raw["started"]) if isinstance(raw.get("started"), int) else sum(1 for s in starts if s.state == "started"),
+            failed=int(raw["failed"]) if isinstance(raw.get("failed"), int) else sum(1 for s in starts if s.state == "failed"),
+            starts=starts,
+            raw=raw,
+            region=region,
+            starting=int(raw["starting"]) if isinstance(raw.get("starting"), int) else sum(1 for s in starts if s.state in ("dispatching", "queued")),
+            # An older server answers when the batch ended and sends no complete.
+            complete=raw["complete"] if isinstance(raw.get("complete"), bool) else not any(s.state in ("dispatching", "queued") for s in starts),
+        )
+
+
+@dataclass
+class RepoCacheResult:
+    """One dependency cache looked up for a checkout: ``status`` is ``restored``, ``miss`` or
+    ``skipped`` (with a ``reason``)."""
+
+    ecosystem: str
+    lockfile: str
+    status: str
+    reason: Optional[str] = None
+    #: On a restored entry, the user ID of the member of the organization who saved it.
+    saved_by: Optional[str] = None
+
+
+@dataclass
+class SandboxRestore:
+    """The snapshot restore of a box that is ``restoring`` (sandscale/technical-issue #27)."""
+
+    snapshot_id: str
+    started_at: Optional[datetime] = None
+
+    @classmethod
+    def from_raw(cls, raw: Raw) -> "SandboxRestore":
+        return cls(snapshot_id=str(raw.get("snapshot_id") or ""), started_at=parse_time(raw.get("started_at")))
+
+
+@dataclass
+class RepoCheckout:
+    """What a start that named a repository checked out, and where."""
+
+    repository: str
+    #: The checkout's directory in the sandbox.
+    dir: str
+    raw: Raw
+    #: The ref the start named; None for the default branch.
+    ref: Optional[str] = None
+    #: The commit checked out.
+    commit: Optional[str] = None
+    #: The sandbox's git grant of the repository: later fetches and pushes go through it.
+    grant_id: Optional[str] = None
+    #: What the grant allows: ``read`` or ``read_write``.
+    mode: Optional[str] = None
+    #: How long the clone took on the server's clock, in milliseconds.
+    clone_ms: int = 0
+    #: The organization's dependency caches looked up for the checkout, one per lockfile found;
+    #: empty unless the start asked for them (``caches=True``).
+    caches: List[RepoCacheResult] = field(default_factory=list)
+
+    @classmethod
+    def from_raw(cls, raw: Raw) -> "RepoCheckout":
+        return cls(
+            repository=str(raw.get("repository") or ""),
+            dir=str(raw.get("dir") or ""),
+            raw=raw,
+            ref=_str(raw, "ref"),
+            commit=_str(raw, "commit"),
+            grant_id=_str(raw, "grant_id"),
+            mode=_str(raw, "mode"),
+            clone_ms=int(raw.get("clone_ms") or 0),
+            caches=[
+                RepoCacheResult(
+                    ecosystem=str(c.get("ecosystem") or ""),
+                    lockfile=str(c.get("lockfile") or ""),
+                    status=str(c.get("status") or ""),
+                    reason=_str(c, "reason"),
+                    saved_by=_str(c, "saved_by"),
+                )
+                for c in (raw.get("caches") or [])
+                if isinstance(c, dict)
+            ],
         )
 
 
@@ -109,7 +264,10 @@ class RunResult:
     #: Why the sandbox could not run the command at all (``exit_code`` is then -1); a command
     #: that ran and failed has none.
     error: Optional[str] = None
-    #: True when the output callbacks received live output; False when they got it at the end.
+    #: True when output reached the callbacks while the command still ran (at least 250 ms before
+    #: its end); False when it all arrived with the end (a server or proxy that held the stream, a
+    #: command that printed only as it ended or printed nothing) or the server answered with the
+    #: finished result.
     streamed: bool = False
     #: What about the result needs attention (empty when nothing does); key on ``kind``.
     notices: "list[Notice]" = field(default_factory=list)
@@ -141,7 +299,7 @@ class RunEnd:
 
 @dataclass
 class Notice:
-    """A notice of a result (https://sandscale.dev/docs/reference/api/sandboxes, the account notices' shape): its ``id``, a
+    """A notice of a result: its ``id``, a
     stable ``kind`` to key on, one ``message`` for a person, a ``severity``, and the kind's own
     fields (``action``, ``host``, ``seconds_left``, ...) in ``fields``."""
 
@@ -275,7 +433,7 @@ class OutputLine:
 
 @dataclass
 class OutputView:
-    """A view of a run's output (https://sandscale.dev/docs/reference/api/sandboxes)."""
+    """A view of a run's output."""
 
     kind: str
     stream: str
@@ -296,8 +454,7 @@ class OutputView:
     def from_raw(cls, raw: Any) -> Optional["OutputView"]:
         if not isinstance(raw, dict):
             return None
-        total_lines = raw.get("total_lines")
-        totals: dict[str, Any] = total_lines if isinstance(total_lines, dict) else {}
+        totals = raw.get("total_lines") if isinstance(raw.get("total_lines"), dict) else {}
         count = raw.get("match_count")
         lines = []
         for item in raw.get("lines") or []:
@@ -352,7 +509,7 @@ class RunOutput:
     #: ``"running"`` or ``"not_kept"`` when there is no output.
     reason: Optional[str] = None
     #: What about the finished run needs attention (empty when nothing does).
-    notices: list[Notice] = field(default_factory=list)
+    notices: list = field(default_factory=list)
     #: The view asked for; stdout and stderr are then empty.
     view: Optional[OutputView] = None
 
@@ -432,6 +589,95 @@ class SandboxActivity:
             to=str(raw.get("to") or ""),
             total=int(raw.get("total") or 0),
             days=[ActivityDay(date=str(d.get("date") or ""), count=int(d.get("count") or 0)) for d in days],
+            raw=raw,
+            region=region,
+        )
+
+
+@dataclass
+class ComputeKind:
+    """One kind of compute action and the filter group it belongs to."""
+
+    kind: str
+    group: str
+    label: str
+
+
+@dataclass
+class ComputeActivityDay:
+    """One UTC day (``YYYY-MM-DD``) of a group: ``kinds`` counts the day's actions per kind and
+    ``summary`` is the server's tooltip words without the date."""
+
+    date: str
+    count: int
+    kinds: dict[str, int]
+    vcpu_hours: float
+    summary: str
+
+
+@dataclass
+class ComputeActivityGroup:
+    """One filter of the Sandscale console: ``id`` is ``all``, ``sandboxes``, ``workspaces``,
+    ``workstations`` or ``build_hosts``. ``headline`` is the server's subtitle; ``busiest`` is
+    ``{"date", "count", "text"}`` or ``None`` when no day had an action."""
+
+    id: str
+    label: str
+    total: int
+    vcpu_hours: float
+    headline: str
+    busiest: Optional[dict[str, Any]]
+    days: list[ComputeActivityDay]
+
+
+@dataclass
+class ComputeActivity:
+    """What you did on compute per UTC day (``sandboxes.compute_activity``): ``from_`` and ``to``
+    are the first and last day counted (``to`` is today), ``scope`` whose activity this is and
+    ``scopes`` the scopes the caller may ask for. The server decides every count and word."""
+
+    from_: str
+    to: str
+    scope: str
+    scopes: list[str]
+    kinds: list[ComputeKind]
+    groups: list[ComputeActivityGroup]
+    raw: Raw
+    region: Optional[str] = None
+
+    @classmethod
+    def from_raw(cls, raw: Raw, region: Optional[str]) -> "ComputeActivity":
+        def maps(v: Any) -> list[Mapping[str, Any]]:
+            return [x for x in v or [] if isinstance(x, Mapping)]
+
+        def group(g: Mapping[str, Any]) -> ComputeActivityGroup:
+            busiest = g.get("busiest")
+            return ComputeActivityGroup(
+                id=str(g.get("id") or ""),
+                label=str(g.get("label") or ""),
+                total=int(g.get("total") or 0),
+                vcpu_hours=float(g.get("vcpu_hours") or 0),
+                headline=str(g.get("headline") or ""),
+                busiest=dict(busiest) if isinstance(busiest, Mapping) else None,
+                days=[
+                    ComputeActivityDay(
+                        date=str(d.get("date") or ""),
+                        count=int(d.get("count") or 0),
+                        kinds={str(k): int(n or 0) for k, n in (d.get("kinds") or {}).items()},
+                        vcpu_hours=float(d.get("vcpu_hours") or 0),
+                        summary=str(d.get("summary") or ""),
+                    )
+                    for d in maps(g.get("days"))
+                ],
+            )
+
+        return cls(
+            from_=str(raw.get("from") or ""),
+            to=str(raw.get("to") or ""),
+            scope=str(raw.get("scope") or "me"),
+            scopes=[str(x) for x in raw.get("scopes") or []],
+            kinds=[ComputeKind(str(k.get("kind") or ""), str(k.get("group") or ""), str(k.get("label") or "")) for k in maps(raw.get("kinds"))],
+            groups=[group(g) for g in maps(raw.get("groups"))],
             raw=raw,
             region=region,
         )
@@ -556,6 +802,8 @@ class CacheResult:
     #: An entry for the key exists (a save never overwrites it).
     exists: bool = False
     size_bytes: int = 0
+    #: Restore: on a hit, the user ID of the member of the organization who saved the entry.
+    saved_by: Optional[str] = None
 
     @classmethod
     def from_raw(cls, raw: Raw) -> "CacheResult":
@@ -569,6 +817,7 @@ class CacheResult:
             saved=raw.get("saved") is True,
             exists=raw.get("exists") is True,
             size_bytes=int(raw.get("size_bytes") or 0),
+            saved_by=_str(raw, "saved_by"),
         )
 
 

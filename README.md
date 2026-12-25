@@ -24,7 +24,7 @@ with Sandscale() as sandscale:  # SANDSCALE_API_KEY from the environment
     box = sandscale.sandboxes.create(template="builtin:python", timeout_seconds=600)
     # BUILTIN_TEMPLATES lists the built-ins: base (default), python, node, go, go_postgres (Go with PostgreSQL 17
     # running on 127.0.0.1:5432, TEST_DATABASE_URL set), minimal. The default image has
-    # Python 3 with pip, Node.js with npm, git, curl, a C compiler, jq and unzip (https://sandscale.dev/docs/concepts/sandboxes).
+    # Python 3 with pip, Node.js with npm, git, curl, a C compiler, jq and unzip.
     try:
         run = sandscale.sandboxes.run(
             box.id,
@@ -80,12 +80,13 @@ says, per region, the next cursor or the error that region answered.
 | `caches` | `list`, `delete` |
 | `workspaces` | `list`, `get`, `start`, `stop`, `connect_info` |
 | `build_hosts` | `list_pools`, `list`, `get`, `start` (take a lease of a pool), `stop` (release it), `connect_info`, `ssh_certificate` |
-| `sandboxes` | `create` (`network`, `image`, `runtime`, `environment_id`), `get`, `list`, `run` (live stdout and stderr, exit code), `logs`, `write_file`, `read_file`, `list_files`, `pause`, `resume`, `snapshot`, `list_snapshots`, `stop`, `expose_port`, `list_ports`, `close_port`, `create_preview_link`, `list_preview_links`, `revoke_preview_link`, `ssh_info`, `ssh_certificate` |
+| `sandboxes` | `create` (`network`, `image`, `runtime`, `environment_id`), `create_many` (many from one snapshot), `get`, `list`, `run` (live stdout and stderr, exit code), `logs`, `write_file`, `read_file`, `list_files`, `pause`, `resume`, `snapshot`, `list_snapshots`, `stop`, `expose_port`, `list_ports`, `close_port`, `create_preview_link`, `list_preview_links`, `revoke_preview_link`, `ssh_info`, `ssh_certificate` |
 | `snapshots` | `list` (with quota usage), `get`, `delete` |
 | `templates` | `create`, `list`, `get`, `delete`, `build_status` |
 | `policy` | `get`, `set` |
 | `webhooks` | `list`, `create`, `delete`, `verify` (also `verify_webhook_signature`) |
 | `traces` | `list`, `get`, `get_export`, `set_export`, `delete_export`, `test_export` |
+| `network` | `overview`, `effective`, `check`, `presets`, `box` (what a sandbox, workspace, workstation or lease can reach and why), `box_check`, `agent_hosts`, `traffic`, `people`, `set_workspace`, `open_workspace`, `close_workspace`; `network.defaults` (`get`, `set`, `clear`: your own); `network.settings` (`get`, `set`, `clear`: administrators). See https://docs.sandscale.dev |
 | `execute`, `search`, `tasks`, `code_policy` | code mode (below): `tasks.get`, `tasks.wait`, `code_policy.get`, `code_policy.set` |
 | `api` | the typed API (below): every operation as `api.<namespace>.<function>(**args)` |
 | `objects` | buckets (`create_bucket`, `list_buckets`, `get_bucket`, `update_bucket`, `delete_bucket`), lifecycle, policy, access keys, `limits` |
@@ -374,9 +375,26 @@ never retried. Calls that change something are sent once.
   every region, a credential of one region is refused in another with `wrong_region`
   (`RegionError`, with `region`).
 - **Vault environment on sandboxes** needs a server with `vault_env`
-  (https://sandscale.dev/docs/guides/vault-secrets). A server from before it ignores the
+ . A server from before it ignores the
   field.
 - Synchronous client only; an asyncio client is a follow-up.
+
+## Compute activity
+
+`sandboxes.compute_activity(days=, scope=)` reads what you did on compute per UTC day (sandbox
+commands and starts, batch runs, workspace sessions and commands, workstation sessions, build host
+leases and jobs, agent runs) with the vCPU-hours each day used, in one region
+(`GET /api/v1/sandbox/compute-activity`; `sandboxes.activity()` still counts sandbox commands only).
+`days` is 1 to 371 (365 by default). `scope="organization"` counts everyone in the organization for
+Owners and Administrators, naming no person; a Member gets a `PermissionDeniedError` with code
+`forbidden`. The answer carries every console filter (`groups`: all, sandboxes, workspaces,
+workstations, build_hosts) with the server's own headline, busiest day and tooltip words.
+
+```python
+a = sandscale.sandboxes.compute_activity(days=30)
+for d in a.groups[0].days:
+    print(d.date, d.summary)
+```
 
 ## Tests
 

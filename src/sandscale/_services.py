@@ -19,8 +19,12 @@ from ._processes import (
     PROCESS_WAIT_PORT_SCRIPT,
 )
 from ._handle import SandboxOps
+from . import _lifecycle as _lc
+from . import _workspace_runs as _wr
+from ._privnet import PrivateNetworkMembership, PrivateService, PrivateServices, service_body
 from ._transport import Transport, seg
 from .errors import SandboxWakingError, SandscaleError, ServerError
+from .lease_exec import LeaseExecResult, LeaseRunOutput
 from .admin_models import (
     AppShareResult,
     BackupVerification,
@@ -30,6 +34,7 @@ from .admin_models import (
     OpenLink,
     PortExposure,
     PreviewLink,
+    PublicPreviewStatus,
     SandboxSshCertificate,
     SandboxSshInfo,
     WorkspaceApp,
@@ -55,7 +60,9 @@ from .models import (
     RunResult,
     Sandbox,
     SandboxActivity,
+    ComputeActivity,
     Snapshot,
+    SnapshotBatch,
     SSHCertificate,
     VaultEnvRef,
     Volume,
@@ -185,6 +192,49 @@ def shell_command(line: str) -> list[str]:
     return ["sh", "-c", SHELL_SCRIPT, "sh", line]
 
 
+#: The most sandboxes one batch from a snapshot starts (the server's bound).
+MAX_SNAPSHOT_BATCH = 64
+#: How long ``create_many`` waits for its answer: the server bounds the whole batch to 4 minutes.
+SNAPSHOT_BATCH_TIMEOUT = 300.0
+
+
+def create_many_body(
+    count: int,
+    *,
+    snapshot_id: Optional[str],
+    template: Optional[str],
+    cpu_count: Optional[int],
+    memory_mb: Optional[int],
+    disk_mb: Optional[int],
+    timeout_seconds: Optional[int],
+    command: Optional[Sequence[str]],
+    name: Optional[str],
+    labels: Optional[Mapping[str, str]],
+    metadata: Optional[Mapping[str, str]],
+    network: Optional[str],
+    image: Optional[str],
+) -> dict[str, Any]:
+    """The body of a batch from a snapshot; refuses one that names no snapshot or template."""
+    if not snapshot_id and not template:
+        raise SandscaleError(0, "invalid_request", "create_many starts sandboxes from a snapshot: pass snapshot_id, or template naming a template made from a snapshot")
+    fields = {
+        "count": count,
+        "snapshot_id": snapshot_id,
+        "template_id": template,
+        "cpu_count": cpu_count,
+        "mem_mb": memory_mb,
+        "disk_mb": disk_mb,
+        "ttl_seconds": timeout_seconds,
+        "command": list(command) if command is not None else None,
+        "name": name,
+        "labels": dict(labels) if labels is not None else None,
+        "metadata": dict(metadata) if metadata is not None else None,
+        "network": network,
+        "image": image,
+    }
+    return {k: v for k, v in fields.items() if v is not None}
+
+
 class Sandboxes(SandboxOps):
     def __init__(self, t: Transport) -> None:
         self._t = t
@@ -208,14 +258,49 @@ class Sandboxes(SandboxOps):
         image: Optional[str] = None,
         runtime: Optional[str] = None,
         environment_id: Optional[str] = None,
+        repo: Optional[str] = None,
+        ref: Optional[str] = None,
+        caches: bool = False,
+        private_network: Optional[bool] = None,
+        services: Optional[Sequence[Union[PrivateService, Mapping[str, Any]]]] = None,
         idempotency_key: Optional[str] = None,
         region: Optional[str] = None,
+        queue: Optional[bool] = None,
+        priority: Optional[int] = None,
+        wait: bool = True,
+        wait_timeout: Optional[float] = None,
     ) -> Sandbox:
         """Starts a sandbox. Limits, entitlement and policy are decided by the server.
 
+        ``queue=True`` asks that a start the plan's concurrent boxes, the region's capacity or the
+        fair share holds back waits in the start queue instead of being refused (the server
+        decides which limits queue); ``priority`` (0 to 9, higher first) orders the
+        organization's own queue. A start held back answers a sandbox with status ``queued``, no
+        id, and the queued start in ``raw["queued"]``: follow it with
+        ``client.parallel.queued_start``.
+
+        ``repo`` starts it with a repository checked out: a repository of one of the
+        organization's source connections, ``owner/name`` for GitHub or a GitLab project path such
+        as ``group/sub/app``, at ``ref`` (a branch, tag or commit; left out is the default branch).
+        The server clones it in the sandbox and no provider token reaches the sandbox or this SDK;
+        the answer's ``repo`` says where it is and ``start`` whether the sandbox was ``warm`` or
+        ``cold``. A repository no connection covers is refused with 404 ``repository_not_covered``
+        and nothing is started.
+
+        ``caches=True`` (with ``repo`` only) also restores the organization's dependency caches
+        for the lockfiles in the checkout (``repo.caches``, each restored entry with
+        ``saved_by``). It is off unless asked: an entry is whatever a member of the organization
+        saved first under the lockfile's key, so restoring it trusts that member's files.
+
         ``idempotency_key`` makes the start safe to retry: the same key starts one sandbox (the
         server stores it per organization), and a connection error or a 429, 502, 503 or 504 is
-        retried automatically.
+        retried automatically. Left out, a key of this call's own is sent, the same on every
+        retry of it.
+
+        A start from a snapshot whose /workspace is still being restored answers ``restoring``;
+        ``create`` then waits until the box is ``running`` (``wait_timeout`` seconds, default
+        1800). ``wait=False`` returns the restoring box at once (commands sent to it wait for the
+        restore). A box whose restore failed raises ``snapshot_restore_failed``.
 
         ``vault_env`` names Sandscale Vault values for the sandbox's environment
         (``VaultEnvRef(name, path, field)`` or a mapping with those keys). The server reads each
@@ -226,7 +311,11 @@ class Sandboxes(SandboxOps):
         says which the organization can use now),
         ``image`` an OCI image pinned by digest (``name@sha256:...``) on a worker that runs
         images of its own, ``runtime`` ``firecracker`` (or another runtime where allowed) and
-        ``environment_id`` a cloud environment the launch options list."""
+        ``environment_id`` a cloud environment the launch options list.
+
+        ``private_network`` joins the sandbox to its private network when it starts (placed on the
+        worker of the network's running boxes; it waits in the start queue when that worker is
+        full) and ``services`` is what it offers there (at most 16, each a name and a port)."""
         fields = {
             "template_id": template,
             "snapshot_id": snapshot_id,
@@ -244,10 +333,94 @@ class Sandboxes(SandboxOps):
             "image": image,
             "runtime": runtime,
             "environment_id": environment_id,
+            "queue": queue,
+            "priority": priority,
+            "repo": repo,
+            "ref": ref,
+            "caches": True if caches else None,
+            "private_network": private_network,
+            "services": service_body(services) if services is not None else None,
         }
         body = {k: v for k, v in fields.items() if v is not None}
-        raw = self._t.request("POST", "/api/v1/sandbox/instances", region=region, json_body=body, idempotency_key=idempotency_key)
-        return Sandbox.from_raw(raw, self._t.region_of(region))
+        raw = self._t.request("POST", "/api/v1/sandbox/instances", region=region, json_body=body,
+                              idempotency_key=idempotency_key or _lc.call_key("create"))
+        if isinstance(raw, dict) and isinstance(raw.get("queued"), dict):
+            return Sandbox(id="", status="queued", raw=raw, region=self._t.region_of(region))
+        box = Sandbox.from_raw(raw, self._t.region_of(region))
+        if box.status == "restoring" and wait:
+            return self.wait_restored(box.id, region=region, timeout=wait_timeout)
+        return box
+
+    def wait_restored(self, sandbox_id: str, *, region: Optional[str] = None, timeout: Optional[float] = None) -> Sandbox:
+        """Waits until a box started from a snapshot has its /workspace restored (``running``);
+        raises ``snapshot_restore_failed`` when the server ended it because its restore failed."""
+        deadline = time.monotonic() + (timeout if timeout is not None else _lc.LONG_WAIT_DEFAULT)
+        attempt = 0
+        while True:
+            box = self.get(sandbox_id, region=region)
+            done = _lc.restored(box)
+            if done is not None:
+                return done
+            if time.monotonic() >= deadline:
+                raise _lc.still_restoring(box)
+            self._t.sleep(_lc.backoff(attempt))
+            attempt += 1
+
+    def create_many(
+        self,
+        *,
+        count: int,
+        snapshot_id: Optional[str] = None,
+        template: Optional[str] = None,
+        cpu_count: Optional[int] = None,
+        memory_mb: Optional[int] = None,
+        disk_mb: Optional[int] = None,
+        timeout_seconds: Optional[int] = None,
+        command: Optional[Sequence[str]] = None,
+        name: Optional[str] = None,
+        labels: Optional[Mapping[str, str]] = None,
+        metadata: Optional[Mapping[str, str]] = None,
+        network: Optional[str] = None,
+        image: Optional[str] = None,
+        region: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
+        wait: bool = True,
+        wait_timeout: Optional[float] = None,
+    ) -> SnapshotBatch:
+        """Starts ``count`` (1 to 64) sandboxes from one snapshot (``snapshot_id``, or a
+        ``template`` made from a snapshot) in one call.
+
+        Each box is admitted like a single start from the snapshot. Nothing waits in the queue:
+        a box the plan's concurrent boxes, the region's capacity or any other check refuses is
+        listed ``failed`` with its ``error_code``; start the rest with another batch once boxes
+        have ended. ``name`` is given to each box with its number (``name-1``, ``name-2``, ...).
+        A whole batch is refused with an error carrying the server's code
+        (``snapshot_not_found``, ``snapshot_not_ready``, ``start_not_queueable``,
+        ``invalid_request``, ``kill_switch_engaged``, ``snapshot_restore_failed``,
+        ``snapshot_batches_busy`` with ``retry_after``, ``queue_full``, ``queue_unavailable``,
+        ``not_sandscale``). It is sent with an ``Idempotency-Key`` (``idempotency_key``, or one of
+        the call's own), so a retry never starts more boxes.
+
+        The batch answers within about 20 seconds; while boxes are still starting (``complete``
+        False) ``create_many`` reads the batch until every box started or failed (``wait_timeout``
+        seconds, default 1800). ``wait=False`` returns the incomplete batch."""
+        body = create_many_body(
+            count, snapshot_id=snapshot_id, template=template, cpu_count=cpu_count, memory_mb=memory_mb, disk_mb=disk_mb,
+            timeout_seconds=timeout_seconds, command=command, name=name, labels=labels, metadata=metadata, network=network, image=image,
+        )
+        raw = self._t.request("POST", "/api/v1/sandbox/batches", region=region, json_body=body, timeout=SNAPSHOT_BATCH_TIMEOUT,
+                              idempotency_key=idempotency_key or _lc.call_key("batch"))
+        batch = SnapshotBatch.from_raw(raw, self._t.region_of(region))
+        deadline = time.monotonic() + (wait_timeout if wait_timeout is not None else _lc.LONG_WAIT_DEFAULT)
+        attempt = 0
+        while wait and not batch.complete:
+            if time.monotonic() >= deadline:
+                raise _lc.still_starting(batch)
+            self._t.sleep(_lc.backoff(attempt))
+            attempt += 1
+            read = self._t.request("GET", f"/api/v1/sandbox/batches/{seg(batch.batch_id)}", region=region)
+            batch = SnapshotBatch.from_raw(_lc.batch_read(read, raw), batch.region)
+        return batch
 
     def get(self, sandbox_id: str, *, region: Optional[str] = None) -> Sandbox:
         raw = self._t.request("GET", f"/api/v1/sandbox/instances/{seg(sandbox_id)}", region=region)
@@ -284,6 +457,19 @@ class Sandboxes(SandboxOps):
         raw = self._t.request("GET", "/api/v1/sandbox/activity", region=region, query={"days": days})
         return SandboxActivity.from_raw(raw, self._t.region_of(region))
 
+    def compute_activity(
+        self, *, days: Optional[int] = None, scope: Optional[str] = None, region: Optional[str] = None
+    ) -> ComputeActivity:
+        """What you did on compute (sandbox commands and starts, batch runs, workspace sessions and
+        commands, workstation sessions, build host leases and jobs, agent runs) per UTC day with the
+        vCPU-hours each day used, in one region. ``days`` is 1 to 371 (365 by default); ``scope`` is
+        ``"me"`` (default) or ``"organization"``, everyone in the organization for Owners and
+        Administrators (no person is named). A Member asking for the organization gets a
+        ``PermissionDeniedError`` with code ``forbidden``; a credential that acts for no person gets
+        ``person_required``."""
+        raw = self._t.request("GET", "/api/v1/sandbox/compute-activity", region=region, query={"days": days, "scope": scope})
+        return ComputeActivity.from_raw(raw, self._t.region_of(region))
+
     def run_test_results(self, run_id: str, *, format: Optional[str] = None, region: Optional[str] = None) -> Raw:
         """A finished run's output read as test results (``go test -json`` prints its report): the
         counts and every failed test with ``file``, ``line`` and ``message``."""
@@ -300,9 +486,41 @@ class Sandboxes(SandboxOps):
         result: Raw = self._t.request("GET", f"/api/v1/sandbox/instances/{seg(sandbox_id)}/test-results", region=region, query=query)
         return result
 
+    def network(self, sandbox_id: str, *, region: Optional[str] = None) -> Raw:
+        """What the sandbox's network reaches, the hosts added to it and by whom, and how to add
+        more."""
+        result: Raw = self._t.request("GET", f"/api/v1/sandbox/instances/{seg(sandbox_id)}/network", region=region)
+        return result
+
+    def add_hosts(self, sandbox_id: str, hosts: Sequence[str], *, region: Optional[str] = None) -> Raw:
+        """Adds public hosts to the sandbox's allowlist and puts them in force at once, with no list
+        and no approval. Only a sandbox started with network allowlist takes added hosts (its network
+        mode never changes), and an agent or API key adds them only to its own person's sandboxes.
+        At most 16 hosts per call and 32 per sandbox; refused hosts are answered in ``refused``."""
+        result: Raw = self._t.request("POST", f"/api/v1/sandbox/instances/{seg(sandbox_id)}/network/hosts", region=region,
+                                      json_body={"hosts": list(hosts)})
+        return result
+
+    def remove_host(self, sandbox_id: str, host: str, *, region: Optional[str] = None) -> None:
+        """Takes a host added to the sandbox away (the organization's own hosts are not removed here)."""
+        self._t.request("DELETE", f"/api/v1/sandbox/instances/{seg(sandbox_id)}/network/hosts/{seg(host)}", region=region)
+
+    def open(self, repository: str, *, ref: Optional[str] = None, pull_request: Optional[int] = None,
+             template_id: Optional[str] = None, name: Optional[str] = None, region: Optional[str] = None) -> Raw:
+        """Opens a repository in a new sandbox: starts one, grants
+        it the repository through the source connection that covers it and starts cloning it into
+        ``dir`` (a pull request's head, a ref or the default branch). Nothing starts when no source
+        connection reaches the repository. Wait for ``clone_run_id`` before running commands in ``dir``."""
+        body: Raw = {"repository": repository}
+        for key, value in (("ref", ref), ("pull_request", pull_request), ("template_id", template_id), ("name", name)):
+            if value is not None:
+                body[key] = value
+        result: Raw = self._t.request("POST", "/api/v1/sandbox/open", region=region, json_body=body)
+        return result
+
     def git_grant(self, sandbox_id: str, repository: str, *, connection_id: Optional[str] = None, region: Optional[str] = None) -> Raw:
         """Lets the sandbox reach a repository through the organization's SCM connection: the
-        answer's ``clone_url`` works inside the sandbox with no token in it (https://sandscale.dev/docs/reference/api/sandboxes)."""
+        answer's ``clone_url`` works inside the sandbox with no token in it."""
         body: Raw = {"repository": repository}
         if connection_id:
             body["connection_id"] = connection_id
@@ -347,7 +565,7 @@ class Sandboxes(SandboxOps):
         return result
 
     def sources(self, *, region: Optional[str] = None) -> List[Raw]:
-        """The organization's source connections (https://sandscale.dev/docs/reference/api/sandboxes): which
+        """The organization's source connections: which
         repositories sandboxes may be granted, never a credential. Connecting and changing them
         is a person's in the console."""
         raw: Raw = self._t.request("GET", "/api/v1/sandbox/sources", region=region)
@@ -357,6 +575,79 @@ class Sandboxes(SandboxOps):
         """The repositories sandboxes may be granted through one source connection."""
         raw: Raw = self._t.request("GET", f"/api/v1/sandbox/sources/{seg(source_id)}/repositories", region=region)
         return [r for r in (raw.get("repositories") or []) if isinstance(r, dict)]
+
+    def source_available_repositories(self, source_id: str, *, region: Optional[str] = None) -> Raw:
+        """The repositories one source connection reaches (a GitHub installation's), each marked
+        ``listed`` when sandboxes may be granted it. Adding one to the list is a person's act in the
+        console; ``configure_url`` is where a person changes what the installation reaches."""
+        raw: Raw = self._t.request("GET", f"/api/v1/sandbox/sources/{seg(source_id)}/available-repositories", region=region)
+        return raw
+
+    def git_publish(self, sandbox_id: str, branch: str, title: str, *, grant_id: Optional[str] = None, repository: Optional[str] = None,
+                    dir: Optional[str] = None, message: Optional[str] = None, body: Optional[str] = None, base: Optional[str] = None,
+                    region: Optional[str] = None) -> Raw:
+        """Commits every change in the checkout, pushes it on a branch through the sandbox's git relay
+        (no token in the sandbox) and opens a pull request from it, in one call."""
+        req: Raw = {"branch": branch, "title": title}
+        for k, v in (("grant_id", grant_id), ("repository", repository), ("dir", dir), ("message", message), ("body", body), ("base", base)):
+            if v is not None:
+                req[k] = v
+        result: Raw = self._t.request("POST", f"/api/v1/sandbox/instances/{seg(sandbox_id)}/git/publish", region=region, json_body=req)
+        return result
+    def discord_connections(self, *, region: Optional[str] = None) -> List[Raw]:
+        """The organization's Discord servers connected through the Sandscale Discord app, with the
+        channels people picked for event groups: the only channels post_discord_message reaches.
+        Connecting, picking channels and disconnecting are a person's in the console
+        (Integrations > Discord)."""
+        raw: Raw = self._t.request("GET", "/api/v1/sandbox/integrations/discord/connections", region=region)
+        return [c for c in (raw.get("connections") or []) if isinstance(c, dict)]
+
+    def discord_channels(self, guild_id: str, *, region: Optional[str] = None) -> List[Raw]:
+        """The text channels of a connected Discord server."""
+        raw: Raw = self._t.request("GET", f"/api/v1/sandbox/integrations/discord/guilds/{seg(guild_id)}/channels", region=region)
+        return [c for c in (raw.get("channels") or []) if isinstance(c, dict)]
+
+    def post_discord_message(self, guild_id: str, channel_id: str, text: str, *, region: Optional[str] = None) -> None:
+        """Posts text (1 to 2000 characters) as the Sandscale bot to a channel a person picked; any
+        other channel is refused with discord_channel_not_linked. Mentions never ping."""
+        self._t.request("POST", "/api/v1/sandbox/integrations/discord/messages",
+                        json_body={"guild_id": guild_id, "channel_id": channel_id, "text": text}, region=region)
+    def issue_trackers(self, *, region: Optional[str] = None) -> List[Raw]:
+        """The Linear workspaces and Jira sites the organization connected. Only their issues can be
+        linked. Connecting and disconnecting are a person's in the console."""
+        raw: Raw = self._t.request("GET", "/api/v1/sandbox/issue-trackers", region=region)
+        return [c for c in (raw.get("connections") or []) if isinstance(c, dict)]
+
+    def link_issue(
+        self, issue: str, target_kind: str, target_id: str, *, provider: Optional[str] = None, region: Optional[str] = None
+    ) -> Raw:
+        """Links a run or sandbox you started, or a pull request URL of a repository on the
+        organization's source connections (target_kind run, sandbox or pull_request), to an issue
+        named by its key (ENG-123) or URL. Sandscale comments the link on the issue once (never
+        output); the same pair again answers the existing link."""
+        body: Raw = {"issue": issue, "target_kind": target_kind, "target_id": target_id}
+        if provider is not None:
+            body["provider"] = provider
+        out: Raw = self._t.request("POST", "/api/v1/sandbox/issue-links", json_body=body, region=region)
+        return out
+
+    def issue_links(
+        self,
+        *,
+        provider: Optional[str] = None,
+        target_kind: Optional[str] = None,
+        target_id: Optional[str] = None,
+        issue_key: Optional[str] = None,
+        region: Optional[str] = None,
+    ) -> List[Raw]:
+        """The organization's issue links, newest first."""
+        params = {k: v for k, v in {"provider": provider, "target_kind": target_kind, "target_id": target_id, "issue_key": issue_key}.items() if v}
+        raw: Raw = self._t.request("GET", "/api/v1/sandbox/issue-links", query=params or None, region=region)
+        return [link for link in (raw.get("links") or []) if isinstance(link, dict)]
+
+    def unlink_issue(self, link_id: str, *, region: Optional[str] = None) -> None:
+        """Removes an issue link you made; the comment on the issue stays."""
+        self._t.request("DELETE", f"/api/v1/sandbox/issue-links/{seg(link_id)}", region=region)
 
     def start_session(
         self,
@@ -372,7 +663,7 @@ class Sandboxes(SandboxOps):
         region: Optional[str] = None,
     ) -> Raw:
         """Starts an interactive session: a shell, or ``command``, kept by the sandbox between
-        calls, its standard input open, on a terminal with ``pty`` (https://sandscale.dev/docs/reference/api/sandboxes)."""
+        calls, its standard input open, on a terminal with ``pty``."""
         body: Raw = {}
         if command is not None:
             body["command"] = ["sh", "-c", command] if isinstance(command, str) else list(command)
@@ -522,13 +813,41 @@ class Sandboxes(SandboxOps):
         except Exception:  # a hint: whatever goes wrong, the call itself wakes the sandbox
             pass
 
-    def snapshot(self, sandbox_id: str, *, label: Optional[str] = None, region: Optional[str] = None) -> Snapshot:
-        """Snapshots the sandbox's /workspace; start from it with ``create(snapshot_id=...)``."""
+    def snapshot(
+        self,
+        sandbox_id: str,
+        *,
+        label: Optional[str] = None,
+        region: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
+        wait: bool = True,
+        wait_timeout: Optional[float] = None,
+    ) -> Snapshot:
+        """Snapshots the sandbox's /workspace; start from it with ``create(snapshot_id=...)``.
+
+        A large workspace answers ``creating`` (the snapshot is taken on the server's own time);
+        ``snapshot`` then reads it until it is ``ready`` (``wait_timeout`` seconds, default 1800)
+        and raises ``snapshot_failed`` with its failure. ``wait=False`` returns it ``creating``.
+        It is sent with an ``Idempotency-Key`` (``idempotency_key``, or one of the call's own), so
+        a retry never takes a second snapshot."""
         body = {"label": label} if label is not None else None
         raw = self._t.request(
-            "POST", f"/api/v1/sandbox/instances/{seg(sandbox_id)}/snapshot", region=region, json_body=body
+            "POST", f"/api/v1/sandbox/instances/{seg(sandbox_id)}/snapshot", region=region, json_body=body,
+            idempotency_key=idempotency_key or _lc.call_key("snapshot"),
         )
-        return Snapshot.from_raw(raw, self._t.region_of(region))
+        snap = Snapshot.from_raw(raw, self._t.region_of(region))
+        deadline = time.monotonic() + (wait_timeout if wait_timeout is not None else _lc.LONG_WAIT_DEFAULT)
+        attempt = 0
+        while wait:
+            done = _lc.taken(snap)
+            if done is not None:
+                return done
+            if time.monotonic() >= deadline:
+                raise _lc.still_taking(snap)
+            self._t.sleep(_lc.backoff(attempt))
+            attempt += 1
+            snap = Snapshot.from_raw(self._t.request("GET", f"/api/v1/sandbox/snapshots/{seg(snap.id)}"), snap.region)
+        return snap
 
     def fork(
         self,
@@ -539,6 +858,7 @@ class Sandboxes(SandboxOps):
         vault_env: Optional[Sequence[Union[VaultEnvRef, Mapping[str, str]]]] = None,
         for_user: Optional[str] = None,
         copy_acknowledged: bool = False,
+        private_network: Optional[bool] = None,
         region: Optional[str] = None,
     ) -> Fork:
         """Forks a running microVM sandbox into ``count`` sandboxes from one memory snapshot, each
@@ -547,7 +867,7 @@ class Sandboxes(SandboxOps):
         re-grants exactly those variables (409 fork_secrets_not_regranted otherwise). ``for_user``
         (a teammate's user ID or email) forks it for them: the children are theirs, and
         ``copy_acknowledged=True`` says the sandbox's files and environment variables are copied as
-        they are."""
+        they are. Children join the parent's private network unless ``private_network`` is False."""
         body: Raw = {"count": count}
         if timeout_seconds is not None:
             body["ttl_seconds"] = timeout_seconds
@@ -556,8 +876,44 @@ class Sandboxes(SandboxOps):
         if for_user:
             body["for_user"] = for_user
             body["copy_acknowledged"] = copy_acknowledged
+        if private_network is not None:
+            body["private_network"] = private_network
         raw = self._t.request("POST", f"/api/v1/sandbox/instances/{seg(sandbox_id)}/fork", region=region, json_body=body)
         return Fork.from_raw(raw, self._t.region_of(region))
+
+    def join_private_network(self, sandbox_id: str, *, region: Optional[str] = None) -> PrivateNetworkMembership:
+        """Joins a running sandbox to its private network (yours, or the project's when the setting
+        says so); it then reaches what the other members offer by name. The server decides: the
+        setting, the plan, your Run code permission on the box, the same worker and the kill
+        switches."""
+        raw = self._t.request("POST", f"/api/v1/sandbox/instances/{seg(sandbox_id)}/private-network", region=region)
+        return PrivateNetworkMembership.from_raw(raw or {}, self._t.region_of(region))
+
+    def leave_private_network(self, sandbox_id: str, *, region: Optional[str] = None) -> PrivateNetworkMembership:
+        """Takes a sandbox out of its private network; its links close."""
+        raw = self._t.request("DELETE", f"/api/v1/sandbox/instances/{seg(sandbox_id)}/private-network", region=region)
+        return PrivateNetworkMembership.from_raw(raw or {}, self._t.region_of(region))
+
+    def services(self, sandbox_id: str, *, region: Optional[str] = None) -> PrivateServices:
+        """What a sandbox offers on its private network and the services of other members it reaches."""
+        raw = self._t.request("GET", f"/api/v1/sandbox/instances/{seg(sandbox_id)}/services", region=region)
+        return PrivateServices.from_raw(raw, self._t.region_of(region))
+
+    def set_services(
+        self,
+        sandbox_id: str,
+        services: Sequence[Union[PrivateService, Mapping[str, Any]]],
+        *,
+        region: Optional[str] = None,
+    ) -> PrivateServices:
+        """Replaces what a sandbox offers (at most 16 services); an empty list offers nothing."""
+        raw = self._t.request(
+            "PUT",
+            f"/api/v1/sandbox/instances/{seg(sandbox_id)}/services",
+            region=region,
+            json_body={"services": service_body(services)},
+        )
+        return PrivateServices.from_raw(raw, self._t.region_of(region))
 
     def get_fork(self, fork_id: str, *, region: Optional[str] = None) -> Fork:
         raw = self._t.request("GET", f"/api/v1/sandbox/forks/{seg(fork_id)}", region=region)
@@ -580,8 +936,13 @@ class Sandboxes(SandboxOps):
         on_stdout: Optional[Callback] = None,
         on_stderr: Optional[Callback] = None,
         region: Optional[str] = None,
+        notify_after_seconds: Optional[int] = None,
     ) -> RunResult:
         """Runs a command and returns its exit code and output.
+
+        ``notify_after_seconds`` tells your inbox (console and the MCP ``sandscale_inbox``) when the
+        command ends if it ran at least this long: ``None`` is the server's default (600), 0 never,
+        otherwise 60 to 86400 (the server refuses other values).
 
         With ``on_stdout`` or ``on_stderr`` the command is started without waiting (``wait``
         false): the server answers with its run id at once, and the output is delivered live, in
@@ -597,16 +958,28 @@ class Sandboxes(SandboxOps):
             body["workdir"] = workdir
         if stdin is not None:
             body["stdin"] = _b64(stdin)
+        if notify_after_seconds is not None:
+            body["notify_after_sec"] = notify_after_seconds
         live = on_stdout is not None or on_stderr is not None
         if live:
             body["wait"] = False
-        raw: Raw = self._t.request(
-            "POST",
-            f"/api/v1/sandbox/instances/{seg(sandbox_id)}/exec",
-            region=region,
-            json_body=body,
-            timeout=timeout + _EXEC_MARGIN,
-        )
+        # A box still restoring its /workspace (409 sandbox_restoring: nothing ran) is asked again.
+        deadline = time.monotonic() + _lc.RESTORING_RETRY
+        while True:
+            try:
+                raw: Raw = self._t.request(
+                    "POST",
+                    f"/api/v1/sandbox/instances/{seg(sandbox_id)}/exec",
+                    region=region,
+                    json_body=body,
+                    timeout=timeout + _EXEC_MARGIN,
+                )
+                break
+            except SandscaleError as e:
+                after = _lc.restoring_wait(e)
+                if after is None or time.monotonic() >= deadline:
+                    raise
+                self._t.sleep(after)
         if not live or "exit_code" in raw:
             result = _run_result(raw, str(raw.get("stdout") or ""), str(raw.get("stderr") or ""), False)
             if live:
@@ -619,16 +992,22 @@ class Sandboxes(SandboxOps):
         run_id = str(raw.get("run_id") or "")
         out = {"stdout": "", "stderr": ""}
         ends: list[RunEnd] = []
-        for chunk in self.logs(sandbox_id, run_id, region=region, on_done=ends.append):
+        clock = _LiveOutput()
+
+        def done(end: RunEnd) -> None:
+            ends.append(end)
+            clock.ended()
+
+        for chunk in self.logs(sandbox_id, run_id, region=region, on_done=done):
             out[chunk.stream] += chunk.data
-            callback = on_stderr if chunk.stream == "stderr" else on_stdout
-            if callback is not None:
-                callback(chunk.data)
+            clock.arrived(chunk.data)
+            clock.call(on_stderr if chunk.stream == "stderr" else on_stdout, chunk.data)
+        clock.ended()
         final: Raw = ends[0].raw if ends else {}
         if not ends or ends[0].exit_code is None:
             # A server whose stream end carries no result: read the run.
             final = self._t.request("GET", f"/api/v1/sandbox/runs/{seg(run_id)}", region=region)
-        return _run_result({**final, "run_id": run_id}, out["stdout"], out["stderr"], True)
+        return _run_result({**final, "run_id": run_id}, out["stdout"], out["stderr"], clock.streamed)
 
     def run_batch(
         self,
@@ -1053,6 +1432,25 @@ class Sandboxes(SandboxOps):
         raw = self._t.request("GET", f"/api/v1/sandbox/instances/{seg(sandbox_id)}/preview-links", region=region)
         return list(raw.get("visibilities") or ["team"])
 
+    def public_preview_status(self, sandbox_id: str, *, region: Optional[str] = None) -> PublicPreviewStatus:
+        """Whether a public link can be made to the sandbox now and, if not, why (``code``, ``reason``)."""
+        raw = self._t.request("GET", f"/api/v1/sandbox/instances/{seg(sandbox_id)}/preview-links", region=region)
+        pub = raw.get("public")
+        if not isinstance(pub, dict):
+            return PublicPreviewStatus(code="public_preview_unavailable", reason="public links are not available here")
+        return PublicPreviewStatus.from_raw(pub)
+
+    def public_preview_policy(self, *, region: Optional[str] = None) -> PublicPreviewStatus:
+        """The organization's public preview switch (``public_links``) and whether public links can be made now."""
+        return PublicPreviewStatus.from_raw(self._t.request("GET", "/api/v1/sandbox/policy/public-preview", region=region))
+
+    def set_public_preview(self, on: bool, *, region: Optional[str] = None) -> PublicPreviewStatus:
+        """Turns public preview links on or off for the organization. Turning them on is done by a
+        person in their own signed-in session and is re-verified (``person_required`` for API keys
+        and agents). Turning them off ends every live public link of the organization at once."""
+        raw = self._t.request("PUT", "/api/v1/sandbox/policy/public-preview", region=region, json_body={"public_links": on})
+        return PublicPreviewStatus.from_raw(raw)
+
     def revoke_preview_link(self, sandbox_id: str, link_id: str, *, region: Optional[str] = None) -> None:
         self._t.request("DELETE", f"/api/v1/sandbox/instances/{seg(sandbox_id)}/preview-links/{seg(link_id)}", region=region)
 
@@ -1089,6 +1487,46 @@ def _vault_ref(ref: Union[VaultEnvRef, Mapping[str, str]]) -> dict[str, str]:
     if isinstance(ref, VaultEnvRef):
         return {"name": ref.name, "path": ref.path, "field": ref.field}
     return {"name": ref["name"], "path": ref["path"], "field": ref["field"]}
+
+
+#: How long before a run's end its output must have reached the callbacks for the run to count as
+#: streamed: a server or proxy that holds the stream delivers every chunk with the end at once.
+LIVE_MARGIN_SECONDS = 0.25
+
+
+class _LiveOutput:
+    """Tells whether output arrived while the run still ran, leaving out the time spent in the
+    caller's callbacks."""
+
+    def __init__(self) -> None:
+        self._first: Optional[float] = None
+        self._end: Optional[float] = None
+        self._busy = 0.0
+
+    def arrived(self, data: str) -> None:
+        if self._first is None and data:
+            self._first = time.monotonic()
+
+    def call(self, callback: Optional[Callback], data: str) -> None:
+        if callback is None:
+            return
+        started = time.monotonic()
+        try:
+            callback(data)
+        finally:
+            if self._first is not None:
+                self._busy += time.monotonic() - started
+
+    def ended(self) -> None:
+        if self._end is None:
+            self._end = time.monotonic()
+
+    @property
+    def streamed(self) -> bool:
+        if self._first is None:
+            return False
+        end = self._end if self._end is not None else time.monotonic()
+        return end - self._first - self._busy >= LIVE_MARGIN_SECONDS
 
 
 def _run_result(raw: Raw, stdout: str, stderr: str, streamed: bool) -> RunResult:
@@ -1138,7 +1576,7 @@ class Volumes:
 
         def one(r: Optional[str]) -> tuple[list[Volume], RegionPage]:
             raw = self._t.request("GET", "/api/v1/sandbox/volumes", region=r)
-            return [Volume.from_raw(v, r) for v in raw.get("data") or []], RegionPage(region=r)
+            return [Volume.from_raw(v, r) for v in raw.get("volumes") or raw.get("data") or []], RegionPage(region=r)
 
         return list_across_regions(self._t, region, one)
 
@@ -1160,7 +1598,8 @@ class Caches:
 
         def one(r: Optional[str]) -> tuple[list[DependencyCache], RegionPage]:
             raw = self._t.request("GET", "/api/v1/sandbox/caches", region=r)
-            return [DependencyCache.from_raw(c, r) for c in raw.get("data") or []], RegionPage(region=r)
+            # The route answers {"caches": [...]}; "data" is read for an older server.
+            return [DependencyCache.from_raw(c, r) for c in raw.get("caches") or raw.get("data") or []], RegionPage(region=r)
 
         return list_across_regions(self._t, region, one)
 
@@ -1339,6 +1778,82 @@ class Workspaces:
         raw = self._t.request("GET", f"/api/v1/orgs/{self._org()}/workspaces/{seg(workspace_id)}/connect", region=region)
         return ConnectInfo.from_raw(raw)
 
+    def exec(  # noqa: A003 - the API's own name
+        self,
+        workspace_id: str,
+        command: Sequence[str],
+        *,
+        env: Optional[Mapping[str, str]] = None,
+        workdir: Optional[str] = None,
+        timeout: Optional[int] = None,
+        stdin: Optional[str] = None,
+        region: Optional[str] = None,
+    ) -> _wr.WorkspaceExecResult:
+        """Runs one command in a running workspace as you and waits for it (the owner only)."""
+        body = _wr.exec_body(command, env, workdir, timeout, stdin, False)
+        raw = self._t.request("POST", f"/api/v1/orgs/{self._org()}/workspaces/{seg(workspace_id)}/exec", region=region,
+                              json_body=body, timeout=float((timeout or 60) + 30))
+        return _wr.WorkspaceExecResult.from_raw(raw)
+
+    def exec_background(
+        self,
+        workspace_id: str,
+        command: Sequence[str],
+        *,
+        env: Optional[Mapping[str, str]] = None,
+        workdir: Optional[str] = None,
+        timeout: Optional[int] = None,
+        stdin: Optional[str] = None,
+        region: Optional[str] = None,
+    ) -> _wr.WorkspaceRunStart:
+        """Starts one command in the background (up to 3600 s) and answers its run at once."""
+        body = _wr.exec_body(command, env, workdir, timeout, stdin, True)
+        raw = self._t.request("POST", f"/api/v1/orgs/{self._org()}/workspaces/{seg(workspace_id)}/exec", region=region, json_body=body)
+        return _wr.WorkspaceRunStart.from_raw(raw)
+
+    def run_output(
+        self,
+        workspace_id: str,
+        run_id: str,
+        *,
+        view: Optional[str] = None,
+        stream: Optional[str] = None,
+        lines: Optional[int] = None,
+        from_line: Optional[int] = None,
+        to_line: Optional[int] = None,
+        pattern: Optional[str] = None,
+        regex: Optional[bool] = None,
+        ignore_case: Optional[bool] = None,
+        context: Optional[int] = None,
+        max_matches: Optional[int] = None,
+        wait: Optional[int] = None,
+        region: Optional[str] = None,
+    ) -> _wr.WorkspaceRunOutput:
+        """A background run's state and a view of its output (default the last 50 lines), also while
+        it runs; ``wait`` (0 to 50 s) holds the answer until it ends."""
+        query = _wr.view_query(view, {"stream": stream, "lines": lines, "from_line": from_line, "to_line": to_line, "pattern": pattern,
+                                      "regex": regex, "ignore_case": ignore_case, "context": context, "max_matches": max_matches}, wait)
+        raw = self._t.request("GET", f"/api/v1/orgs/{self._org()}/workspaces/{seg(workspace_id)}/runs/{seg(run_id)}/output", region=region,
+                              query=query, timeout=float((wait or 0) + 60))
+        return _wr.WorkspaceRunOutput.from_raw(raw)
+
+    def stop_run(self, workspace_id: str, run_id: str, *, region: Optional[str] = None) -> bool:
+        """Ends a background run with its child processes; False when it had already ended."""
+        raw = self._t.request("POST", f"/api/v1/orgs/{self._org()}/workspaces/{seg(workspace_id)}/runs/{seg(run_id)}/stop", region=region)
+        return bool(raw.get("stopped"))
+
+
+def _lease_exec_body(
+    command: Sequence[str], cwd: Optional[str], env: Optional[Mapping[str, str]], timeout_sec: Optional[int], stdin: Optional[str]
+) -> dict[str, Any]:
+    if isinstance(command, str) or not command:
+        raise ValueError("the command is a non-empty list of arguments")
+    body: dict[str, Any] = {"command": list(command)}
+    for k, v in (("cwd", cwd), ("env", dict(env) if env else None), ("timeout_sec", timeout_sec), ("stdin", stdin)):
+        if v is not None:
+            body[k] = v
+    return body
+
 
 class BuildHosts:
     def __init__(self, t: Transport, workspaces: Workspaces) -> None:
@@ -1429,6 +1944,86 @@ class BuildHosts:
         raw = self._t.request("GET", f"/api/v1/orgs/{self._org()}/build/leases/{seg(lease_id)}/runs/{seg(run_id)}", region=region)
         return LeaseRun.from_raw(raw, self._t.region_of(region))
 
+    def exec(
+        self,
+        lease_id: str,
+        command: Sequence[str],
+        *,
+        cwd: Optional[str] = None,
+        env: Optional[Mapping[str, str]] = None,
+        timeout_sec: Optional[int] = None,
+        stdin: Optional[str] = None,
+        region: Optional[str] = None,
+    ) -> LeaseExecResult:
+        """Runs one command on a cloud lease's host without SSH and answers when it ends
+        (``timeout_sec`` at most 600). The server records it as a run of the lease; only the
+        lease's holder reaches it, and a lab lease is refused (409 ``lease_host_not_workspace``)."""
+        raw = self._t.request(
+            "POST",
+            f"/api/v1/orgs/{self._org()}/build/leases/{seg(lease_id)}/exec",
+            region=region,
+            json_body=_lease_exec_body(command, cwd, env, timeout_sec, stdin),
+            # The command may run its whole timeout (the server's default 60 s) plus the worker's margin;
+            # the client's default request timeout would otherwise cut it.
+            timeout=float(timeout_sec if timeout_sec and timeout_sec > 0 else 60) + _EXEC_MARGIN,
+        )
+        return LeaseExecResult.from_raw(raw, self._t.region_of(region))
+
+    def exec_background(
+        self,
+        lease_id: str,
+        command: Sequence[str],
+        *,
+        cwd: Optional[str] = None,
+        env: Optional[Mapping[str, str]] = None,
+        timeout_sec: Optional[int] = None,
+        stdin: Optional[str] = None,
+        region: Optional[str] = None,
+    ) -> LeaseRun:
+        """Starts one command on a cloud lease's host and answers at once with its run (the
+        server bounds it to 15 minutes); read its log with ``run_output``."""
+        body = _lease_exec_body(command, cwd, env, timeout_sec, stdin)
+        body["wait"] = False
+        raw = self._t.request("POST", f"/api/v1/orgs/{self._org()}/build/leases/{seg(lease_id)}/exec", region=region, json_body=body)
+        run = raw.get("run")
+        if not isinstance(run, dict):
+            run = {"id": raw.get("run_id"), "lease_id": raw.get("lease_id"), "state": raw.get("state")}
+        return LeaseRun.from_raw(run, self._t.region_of(region))
+
+    def run_output(
+        self,
+        lease_id: str,
+        run_id: str,
+        *,
+        view: Optional[str] = None,
+        lines: Optional[int] = None,
+        from_line: Optional[int] = None,
+        to_line: Optional[int] = None,
+        pattern: Optional[str] = None,
+        regex: Optional[bool] = None,
+        ignore_case: Optional[bool] = None,
+        context: Optional[int] = None,
+        max_matches: Optional[int] = None,
+        region: Optional[str] = None,
+    ) -> LeaseRunOutput:
+        """Part of a lease run's log (``view`` ``"tail"`` by default, or ``"head"``,
+        ``"range"``, ``"search"``, ``"errors"``). Holder only; ``running`` True: read again later."""
+        query = {
+            "view": view,
+            "lines": lines,
+            "from": from_line,
+            "to": to_line,
+            "pattern": pattern,
+            "regex": regex,
+            "ignore_case": ignore_case,
+            "context": context,
+            "max_matches": max_matches,
+        }
+        raw = self._t.request(
+            "GET", f"/api/v1/orgs/{self._org()}/build/leases/{seg(lease_id)}/runs/{seg(run_id)}/output", query=query, region=region
+        )
+        return LeaseRunOutput.from_raw(raw, self._t.region_of(region))
+
     def list_artifacts(self, lease_id: str, *, region: Optional[str] = None) -> List[LeaseArtifact]:
         raw = self._t.request("GET", f"/api/v1/orgs/{self._org()}/build/leases/{seg(lease_id)}/artifacts", region=region)
         return [LeaseArtifact.from_raw(a, self._t.region_of(region)) for a in raw.get("artifacts") or []]
@@ -1499,6 +2094,30 @@ class Workstations:
 
     def __init__(self, t: Transport) -> None:
         self._t = t
+
+    def wake(
+        self,
+        workstation_id: str,
+        *,
+        wait: bool = True,
+        timeout: float = 300.0,
+        poll: float = 5.0,
+        region: Optional[str] = None,
+    ) -> Raw:
+        """Wakes a sleeping or stopped workstation from its last save and answers it.
+
+        The route waits for the machine about 20 seconds and then answers state ``waking`` while
+        it boots on; with ``wait`` (the default) this reads the workstation until it is no longer
+        waking, within ``timeout`` seconds. The answer's ``state`` is ``running`` once the desktop
+        is up; ``sleeping`` or ``stopped`` with ``state_reason`` when the start failed; still
+        ``waking`` when the wait ran out (call ``wake`` again: it waits for the same wake)."""
+        path = f"/api/v1/workstations/{seg(workstation_id)}"
+        ws: Raw = self._t.request("POST", path + "/wake", region=region, json_body={})
+        until = time.monotonic() + timeout
+        while wait and ws.get("state") == "waking" and time.monotonic() < until:
+            self._t.sleep(min(poll, max(until - time.monotonic(), 0.0)))
+            ws = self._t.request("GET", path, region=region)
+        return ws
 
     def remote_desktop(
         self,

@@ -43,6 +43,37 @@ class Limits:
     network: List[str] = field(default_factory=list)
     #: Modes that exist but are not available, with the reason.
     network_unavailable: Dict[str, str] = field(default_factory=dict)
+    #: Open web for the organization now (Sandscale): offered or why not, and each box's limits.
+    open_web: Optional["OpenWeb"] = None
+
+
+@dataclass
+class OpenWeb:
+    """Open web (``network="open_web"``) as the server reports it in the launch options."""
+    offered: bool
+    #: Why not: open_web_not_offered, network_not_in_plan, open_web_disabled (Sandscale), open_web_off_by_organization, open_web_account_standing, egress_monthly_cap_reached or egress_daily_cap_reached.
+    reason: Optional[str] = None
+    #: cell or organization, when a Sandscale kill switch holds it off.
+    kill_switch: Optional[str] = None
+    mbps: Optional[int] = None
+    max_connections: Optional[int] = None
+    new_connections_per_second: Optional[float] = None
+    #: The organization's open web bytes of the UTC day (both directions) and its cap.
+    daily_cap_bytes: Optional[int] = None
+    used_bytes_today: Optional[int] = None
+    resets_at: Optional[str] = None
+    ports: List[int] = field(default_factory=list)
+    mail_ports_blocked: List[int] = field(default_factory=list)
+    #: The organization's own switch: "on", or "off" when an administrator turned open web off.
+    organization_switch: Optional[str] = None
+    #: suspended, trust_limited, payment_restricted or compute_paused (with open_web_account_standing).
+    standing: Optional[str] = None
+    #: What open web needs, in the server's words.
+    requirements: List[str] = field(default_factory=list)
+    #: The organization's open web bytes of the calendar month (UTC) and its cap.
+    monthly_cap_bytes: Optional[int] = None
+    used_bytes_this_month: Optional[int] = None
+    month_resets_at: Optional[str] = None
 
 
 @dataclass
@@ -51,7 +82,7 @@ class TemplateOption:
     startable: bool
     contains: Optional[str] = None
     reason: Optional[str] = None
-    # The least memory the template runs in (builtin:desktop); a start below it is refused.
+    # The least memory the template runs in (builtin:desktop 2048, builtin:browser 1024); a start below it is refused.
     min_mem_mb: Optional[int] = None
 
 
@@ -170,6 +201,7 @@ def capabilities(t: Transport, region: Optional[str] = None) -> Capabilities:
         size_region=_str(size.get("region")),
         size_note=_str(size.get("region_note")),
     )
+    limits.open_web = open_web_of(_obj(opts.get("network")))
     for o in _list(_obj(opts.get("network")).get("options")):
         value = _str(o.get("value"))
         if not value:
@@ -241,3 +273,33 @@ def _usage(u: Raw) -> UsageBalance:
         out.daily_cap_reached = True
         out.retry_at = _str(daily.get("retry_at"))
     return out
+
+
+def open_web_of(network: Raw) -> Optional[OpenWeb]:
+    """The launch options' network.open_web, or None when the server reports none (Keystone)."""
+    ow = network.get("open_web")
+    if not isinstance(ow, dict):
+        return None
+    limits, usage = _obj(ow.get("limits")), _obj(ow.get("usage"))
+    ints = lambda v: [x for x in v if isinstance(x, int) and not isinstance(x, bool)] if isinstance(v, list) else []  # noqa: E731
+    rate = limits.get("new_connections_per_second")
+    cap = _num(limits.get("daily_cap_bytes"))
+    return OpenWeb(
+        offered=ow.get("offered") is True,
+        reason=_str(ow.get("reason")),
+        kill_switch=_str(ow.get("kill_switch")),
+        mbps=_num(limits.get("mbps")),
+        max_connections=_num(limits.get("max_connections")),
+        new_connections_per_second=float(rate) if isinstance(rate, (int, float)) and not isinstance(rate, bool) else None,
+        daily_cap_bytes=cap if cap is not None else _num(usage.get("cap_bytes")),
+        used_bytes_today=_num(usage.get("reserved_bytes")),
+        resets_at=_str(usage.get("reset_at")),
+        ports=ints(ow.get("ports")),
+        mail_ports_blocked=ints(ow.get("mail_ports_blocked")),
+        organization_switch=_str(ow.get("organization_switch")),
+        standing=_str(ow.get("standing")),
+        requirements=[x for x in ow.get("requirements") or [] if isinstance(x, str)] if isinstance(ow.get("requirements"), list) else [],
+        monthly_cap_bytes=_num(usage.get("month_cap_bytes")),
+        used_bytes_this_month=_num(usage.get("month_used_bytes")),
+        month_resets_at=_str(usage.get("month_reset_at")),
+    )

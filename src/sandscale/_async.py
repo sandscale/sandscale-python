@@ -18,7 +18,8 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from . import _ops
+from . import _lifecycle as _lc, _ops, _upload
+from ._privnet import PrivateNetworkMembership, PrivateService, PrivateServices, service_body
 from ._ops import CommandInfo, FileInfo, FileListing, ForkPage, ListEntry, SandboxLifetime, SandboxMetrics
 from ._transport import (
     _MAX_BACKOFF,
@@ -34,10 +35,11 @@ from ._transport import (
     _sandscale_region,
     _unknown_region,
     check_url,
+    redact_link_token,
     seg,
 )
 from .errors import APIConnectionError, RegionError, SandscaleError, ServerError, approval_pending
-from .models import BatchResult, Fork, ListResult, OutputChunk, RegionPage, RunEnd, RunOutput, RunResult, Sandbox
+from .models import BatchResult, Fork, ListResult, OutputChunk, RegionPage, RunEnd, RunOutput, RunResult, Sandbox, Snapshot, SnapshotBatch
 
 Raw = dict[str, Any]
 Callback = Callable[[str], None]
@@ -230,9 +232,23 @@ class AsyncTransport(Transport):
         try:
             return await self._ahttp.request(method, url, headers=headers, content=content, params=params, timeout=timeout or self._timeout)
         except httpx.TimeoutException as e:
-            raise APIConnectionError(f"{method} {urlsplit(url).path} timed out") from e
+            raise APIConnectionError(f"{method} {redact_link_token(urlsplit(url).path)} timed out") from e
         except httpx.TransportError as e:
-            raise APIConnectionError(f"{method} {urlsplit(url).path} failed: {type(e).__name__}") from e
+            raise APIConnectionError(f"{method} {redact_link_token(urlsplit(url).path)} failed: {type(e).__name__}") from e
+
+    async def aput_link(self, path: str, data: bytes, *, content_type: str, region: Optional[str] = None, timeout: Optional[float] = None) -> Any:
+        """The async ``put_link``: one PUT with no credential."""
+        r = self.region_of(region)
+        origin = self.link_origin(r) if (r is None or r in self._region_urls or self._sandscale) else await self.aorigin_for(r)
+        try:
+            resp = await self._ahttp.request("PUT", f"{origin}{path}", headers=self.link_headers(content_type), content=data, timeout=timeout or self._timeout)
+        except httpx.TimeoutException:
+            raise APIConnectionError(f"PUT {redact_link_token(path)} timed out") from None
+        except httpx.TransportError as e:
+            raise APIConnectionError(f"PUT {redact_link_token(path)} failed: {type(e).__name__}") from None
+        if resp.status_code >= 400:
+            raise _parse(resp)
+        return resp.json() if resp.content else None
 
 
 def _parse(resp: httpx.Response) -> SandscaleError:
@@ -281,20 +297,119 @@ class AsyncSandboxes:
         network: Optional[str] = None,
         image: Optional[str] = None,
         environment_id: Optional[str] = None,
+        repo: Optional[str] = None,
+        ref: Optional[str] = None,
+        caches: bool = False,
+        private_network: Optional[bool] = None,
+        services: Optional[Sequence[Union[PrivateService, Mapping[str, Any]]]] = None,
         idempotency_key: Optional[str] = None,
         region: Optional[str] = None,
+        wait: bool = True,
+        wait_timeout: Optional[float] = None,
     ) -> Sandbox:
-        """Starts a sandbox (as the sync ``create``)."""
+        """Starts a sandbox (as the sync ``create``, waiting for a restore from a snapshot); ``repo`` and ``ref`` start it with a
+        repository of a connected source checked out, and ``caches=True`` (with ``repo``) restores
+        the organization's dependency caches into it (each restored entry names ``saved_by``)."""
         fields = {
             "template_id": template, "snapshot_id": snapshot_id, "cpu_count": cpu_count, "mem_mb": memory_mb,
             "disk_mb": disk_mb, "ttl_seconds": timeout_seconds, "env": dict(env) if env is not None else None,
             "command": list(command) if command is not None else None, "name": name,
             "labels": dict(labels) if labels is not None else None, "metadata": dict(metadata) if metadata is not None else None,
-            "network": network, "image": image, "environment_id": environment_id,
+            "network": network, "image": image, "environment_id": environment_id, "repo": repo, "ref": ref,
+            "caches": True if caches else None,
+            "private_network": private_network, "services": service_body(services) if services is not None else None,
         }
         body = {k: v for k, v in fields.items() if v is not None}
-        raw = await self._t.request("POST", "/api/v1/sandbox/instances", region=region, json_body=body, idempotency_key=idempotency_key)
-        return Sandbox.from_raw(raw, self._t.region_of(region))
+        raw = await self._t.request("POST", "/api/v1/sandbox/instances", region=region, json_body=body,
+                                    idempotency_key=idempotency_key or _lc.call_key("create"))
+        box = Sandbox.from_raw(raw, self._t.region_of(region))
+        if box.status == "restoring" and wait:
+            return await self.wait_restored(box.id, region=region, timeout=wait_timeout)
+        return box
+
+    async def wait_restored(self, sandbox_id: str, *, region: Optional[str] = None, timeout: Optional[float] = None) -> Sandbox:
+        """Waits until a box started from a snapshot is restored (as the sync ``wait_restored``)."""
+        deadline = time.monotonic() + (timeout if timeout is not None else _lc.LONG_WAIT_DEFAULT)
+        attempt = 0
+        while True:
+            box = await self.get(sandbox_id, region=region)
+            done = _lc.restored(box)
+            if done is not None:
+                return done
+            if time.monotonic() >= deadline:
+                raise _lc.still_restoring(box)
+            await self._t.asleep(_lc.backoff(attempt))
+            attempt += 1
+
+    async def snapshot(
+        self,
+        sandbox_id: str,
+        *,
+        label: Optional[str] = None,
+        region: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
+        wait: bool = True,
+        wait_timeout: Optional[float] = None,
+    ) -> Snapshot:
+        """Snapshots the sandbox's /workspace (as the sync ``snapshot``, waiting until it is ready)."""
+        body = {"label": label} if label is not None else None
+        raw = await self._t.request("POST", f"/api/v1/sandbox/instances/{seg(sandbox_id)}/snapshot", region=region, json_body=body,
+                                    idempotency_key=idempotency_key or _lc.call_key("snapshot"))
+        snap = Snapshot.from_raw(raw, self._t.region_of(region))
+        deadline = time.monotonic() + (wait_timeout if wait_timeout is not None else _lc.LONG_WAIT_DEFAULT)
+        attempt = 0
+        while wait:
+            done = _lc.taken(snap)
+            if done is not None:
+                return done
+            if time.monotonic() >= deadline:
+                raise _lc.still_taking(snap)
+            await self._t.asleep(_lc.backoff(attempt))
+            attempt += 1
+            snap = Snapshot.from_raw(await self._t.request("GET", f"/api/v1/sandbox/snapshots/{seg(snap.id)}"), snap.region)
+        return snap
+
+    async def create_many(
+        self,
+        *,
+        count: int,
+        snapshot_id: Optional[str] = None,
+        template: Optional[str] = None,
+        cpu_count: Optional[int] = None,
+        memory_mb: Optional[int] = None,
+        disk_mb: Optional[int] = None,
+        timeout_seconds: Optional[int] = None,
+        command: Optional[Sequence[str]] = None,
+        name: Optional[str] = None,
+        labels: Optional[Mapping[str, str]] = None,
+        metadata: Optional[Mapping[str, str]] = None,
+        network: Optional[str] = None,
+        image: Optional[str] = None,
+        region: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
+        wait: bool = True,
+        wait_timeout: Optional[float] = None,
+    ) -> SnapshotBatch:
+        """Starts ``count`` (1 to 64) sandboxes from one snapshot (as the sync ``create_many``)."""
+        from ._services import SNAPSHOT_BATCH_TIMEOUT, create_many_body
+
+        body = create_many_body(
+            count, snapshot_id=snapshot_id, template=template, cpu_count=cpu_count, memory_mb=memory_mb, disk_mb=disk_mb,
+            timeout_seconds=timeout_seconds, command=command, name=name, labels=labels, metadata=metadata, network=network, image=image,
+        )
+        raw = await self._t.request("POST", "/api/v1/sandbox/batches", region=region, json_body=body, timeout=SNAPSHOT_BATCH_TIMEOUT,
+                                    idempotency_key=idempotency_key or _lc.call_key("batch"))
+        batch = SnapshotBatch.from_raw(raw, self._t.region_of(region))
+        deadline = time.monotonic() + (wait_timeout if wait_timeout is not None else _lc.LONG_WAIT_DEFAULT)
+        attempt = 0
+        while wait and not batch.complete:
+            if time.monotonic() >= deadline:
+                raise _lc.still_starting(batch)
+            await self._t.asleep(_lc.backoff(attempt))
+            attempt += 1
+            read = await self._t.request("GET", f"/api/v1/sandbox/batches/{seg(batch.batch_id)}", region=region)
+            batch = SnapshotBatch.from_raw(_lc.batch_read(read, raw), batch.region)
+        return batch
 
     async def get(self, sandbox_id: str, *, region: Optional[str] = None) -> Sandbox:
         raw = await self._t.request("GET", f"/api/v1/sandbox/instances/{seg(sandbox_id)}", region=region)
@@ -353,6 +468,7 @@ class AsyncSandboxes:
         timeout_seconds: Optional[int] = None,
         for_user: Optional[str] = None,
         copy_acknowledged: bool = False,
+        private_network: Optional[bool] = None,
         region: Optional[str] = None,
     ) -> Fork:
         body: Raw = {"count": count}
@@ -361,8 +477,35 @@ class AsyncSandboxes:
         if for_user:
             body["for_user"] = for_user
             body["copy_acknowledged"] = copy_acknowledged
+        if private_network is not None:
+            body["private_network"] = private_network
         raw = await self._t.request("POST", f"/api/v1/sandbox/instances/{seg(sandbox_id)}/fork", region=region, json_body=body)
         return Fork.from_raw(raw, self._t.region_of(region))
+
+    async def join_private_network(self, sandbox_id: str, *, region: Optional[str] = None) -> PrivateNetworkMembership:
+        """Joins a running sandbox to its private network (as the sync ``join_private_network``)."""
+        raw = await self._t.request("POST", f"/api/v1/sandbox/instances/{seg(sandbox_id)}/private-network", region=region)
+        return PrivateNetworkMembership.from_raw(raw or {}, self._t.region_of(region))
+
+    async def leave_private_network(self, sandbox_id: str, *, region: Optional[str] = None) -> PrivateNetworkMembership:
+        raw = await self._t.request("DELETE", f"/api/v1/sandbox/instances/{seg(sandbox_id)}/private-network", region=region)
+        return PrivateNetworkMembership.from_raw(raw or {}, self._t.region_of(region))
+
+    async def services(self, sandbox_id: str, *, region: Optional[str] = None) -> PrivateServices:
+        raw = await self._t.request("GET", f"/api/v1/sandbox/instances/{seg(sandbox_id)}/services", region=region)
+        return PrivateServices.from_raw(raw, self._t.region_of(region))
+
+    async def set_services(
+        self,
+        sandbox_id: str,
+        services: Sequence[Union[PrivateService, Mapping[str, Any]]],
+        *,
+        region: Optional[str] = None,
+    ) -> PrivateServices:
+        raw = await self._t.request(
+            "PUT", f"/api/v1/sandbox/instances/{seg(sandbox_id)}/services", region=region, json_body={"services": service_body(services)}
+        )
+        return PrivateServices.from_raw(raw, self._t.region_of(region))
 
     async def get_fork(self, fork_id: str, *, region: Optional[str] = None) -> Fork:
         raw = await self._t.request("GET", f"/api/v1/sandbox/forks/{seg(fork_id)}", region=region)
@@ -430,7 +573,17 @@ class AsyncSandboxes:
             body["workdir"] = workdir
         if stdin is not None:
             body["stdin"] = _b64(stdin)
-        raw = await self._t.request("POST", f"/api/v1/sandbox/instances/{seg(sandbox_id)}/exec", region=region, json_body=body, timeout=timeout + _EXEC_MARGIN)
+        # A box still restoring its /workspace (409 sandbox_restoring: nothing ran) is asked again.
+        deadline = time.monotonic() + _lc.RESTORING_RETRY
+        while True:
+            try:
+                raw = await self._t.request("POST", f"/api/v1/sandbox/instances/{seg(sandbox_id)}/exec", region=region, json_body=body, timeout=timeout + _EXEC_MARGIN)
+                break
+            except SandscaleError as e:
+                after = _lc.restoring_wait(e)
+                if after is None or time.monotonic() >= deadline:
+                    raise
+                await self._t.asleep(after)
         return _run_result(raw, str(raw.get("stdout") or ""), str(raw.get("stderr") or ""), False)
 
     async def start_command(
@@ -571,6 +724,43 @@ class AsyncSandboxes:
 
     # Git through the SCM connection (#2604) ----------------------------------
 
+    async def open(self, repository: str, *, ref: Optional[str] = None, pull_request: Optional[int] = None,
+                   template_id: Optional[str] = None, name: Optional[str] = None, region: Optional[str] = None) -> Raw:
+        """Opens a repository in a new sandbox (as the sync ``open``)."""
+        body: Raw = {"repository": repository}
+        for key, value in (("ref", ref), ("pull_request", pull_request), ("template_id", template_id), ("name", name)):
+            if value is not None:
+                body[key] = value
+        result: Raw = await self._t.request("POST", "/api/v1/sandbox/open", region=region, json_body=body)
+        return result
+
+    # Issue links (Linear, Jira) ---------------------------------------------
+
+    async def issue_trackers(self, *, region: Optional[str] = None) -> List[Raw]:
+        """The connected Linear workspaces and Jira sites (as the sync ``issue_trackers``)."""
+        raw: Raw = await self._t.request("GET", "/api/v1/sandbox/issue-trackers", region=region)
+        return [c for c in (raw.get("connections") or []) if isinstance(c, dict)]
+
+    async def link_issue(self, issue: str, target_kind: str, target_id: str, *, provider: Optional[str] = None,
+                         region: Optional[str] = None) -> Raw:
+        """Links a run, sandbox or pull request to an issue (as the sync ``link_issue``)."""
+        body: Raw = {"issue": issue, "target_kind": target_kind, "target_id": target_id}
+        if provider is not None:
+            body["provider"] = provider
+        result: Raw = await self._t.request("POST", "/api/v1/sandbox/issue-links", region=region, json_body=body)
+        return result
+
+    async def issue_links(self, *, provider: Optional[str] = None, target_kind: Optional[str] = None, target_id: Optional[str] = None,
+                          issue_key: Optional[str] = None, region: Optional[str] = None) -> List[Raw]:
+        """The organization's issue links, newest first (as the sync ``issue_links``)."""
+        params = {k: v for k, v in {"provider": provider, "target_kind": target_kind, "target_id": target_id, "issue_key": issue_key}.items() if v}
+        raw: Raw = await self._t.request("GET", "/api/v1/sandbox/issue-links", region=region, query=params or None)
+        return [link for link in (raw.get("links") or []) if isinstance(link, dict)]
+
+    async def unlink_issue(self, link_id: str, *, region: Optional[str] = None) -> None:
+        """Removes an issue link you made (as the sync ``unlink_issue``)."""
+        await self._t.request("DELETE", f"/api/v1/sandbox/issue-links/{seg(link_id)}", region=region)
+
     async def git_grant(self, sandbox_id: str, repository: str, *, connection_id: Optional[str] = None, region: Optional[str] = None) -> Raw:
         """Lets the sandbox reach a repository through the organization's SCM connection (as the sync ``git_grant``)."""
         body: Raw = {"repository": repository}
@@ -578,6 +768,23 @@ class AsyncSandboxes:
             body["connection_id"] = connection_id
         result: Raw = await self._t.request("POST", f"/api/v1/sandbox/instances/{seg(sandbox_id)}/git/repositories", region=region, json_body=body)
         return result
+
+    async def git_clone(self, sandbox_id: str, repository: str, *, dir: Optional[str] = None, connection_id: Optional[str] = None,
+                        region: Optional[str] = None) -> Raw:
+        """Clones a repository into the sandbox through a source connection (as the sync
+        ``git_clone``): grants it, points git's usual URL at the grant and runs ``git clone``. No
+        token enters the sandbox. Returns the grant with ``exit_code`` and ``stderr`` of the clone."""
+        grant = await self.git_grant(sandbox_id, repository, connection_id=connection_id, region=region)
+        for line in grant.get("git_config") or []:
+            at = str(line).rfind(".insteadOf=")
+            if at < 0:
+                continue
+            await self.run(sandbox_id, ["git", "config", "--global", "--add", line[: at + len(".insteadOf")], line[at + len(".insteadOf="):]], region=region)
+        target = dir or repository.rstrip("/").split("/")[-1]
+        res = await self.run(sandbox_id, ["git", "clone", str(grant.get("clone_url", "")), target], timeout=600, region=region)
+        out: Raw = dict(grant)
+        out["exit_code"], out["stderr"] = res.exit_code, res.stderr
+        return out
 
     async def git_grants(self, sandbox_id: str, *, region: Optional[str] = None) -> List[Raw]:
         raw: Raw = await self._t.request("GET", f"/api/v1/sandbox/instances/{seg(sandbox_id)}/git/repositories", region=region)
@@ -595,6 +802,20 @@ class AsyncSandboxes:
             req["base"] = base
         result: Raw = await self._t.request("POST", f"/api/v1/sandbox/instances/{seg(sandbox_id)}/git/pull-requests", region=region, json_body=req)
         return result
+
+    async def git_publish(self, sandbox_id: str, branch: str, title: str, *, grant_id: Optional[str] = None, repository: Optional[str] = None,
+                          dir: Optional[str] = None, message: Optional[str] = None, body: Optional[str] = None, base: Optional[str] = None,
+                          region: Optional[str] = None) -> Raw:
+        req: Raw = {"branch": branch, "title": title}
+        for k, v in (("grant_id", grant_id), ("repository", repository), ("dir", dir), ("message", message), ("body", body), ("base", base)):
+            if v is not None:
+                req[k] = v
+        result: Raw = await self._t.request("POST", f"/api/v1/sandbox/instances/{seg(sandbox_id)}/git/publish", region=region, json_body=req)
+        return result
+
+    async def source_available_repositories(self, source_id: str, *, region: Optional[str] = None) -> Raw:
+        raw: Raw = await self._t.request("GET", f"/api/v1/sandbox/sources/{seg(source_id)}/available-repositories", region=region)
+        return raw
 
     # Files ---------------------------------------------------------------------
 
@@ -630,6 +851,60 @@ class AsyncSandboxes:
         except ValueError:
             parsed = None
         return _ops.parse_project(parsed if isinstance(parsed, dict) else None, len(entries))
+
+    async def upload_link(
+        self,
+        sandbox_id: str,
+        *,
+        kind: Optional[str] = None,
+        dir: Optional[str] = None,
+        path: Optional[str] = None,
+        mode: Optional[str] = None,
+        max_bytes: Optional[int] = None,
+        region: Optional[str] = None,
+    ) -> "_upload.UploadLink":
+        """A single-use upload link (5 minutes) a local tool fills with one PUT of its
+        ``content_type`` and no credential: ``kind="archive"`` (a gzip tar archive unpacked into
+        ``dir``, default /workspace/project) or ``kind="file"`` (raw bytes written to ``path``).
+        Only a person's own sign-in or an API key gets one."""
+        req = _upload.link_request(sandbox_id, kind=kind, dir=dir, path=path, mode=mode, max_bytes=max_bytes)
+        return _upload.parse_link(await self._do(req, region))
+
+    async def fill_upload_link(self, link: "_upload.UploadLink", data: bytes, *, region: Optional[str] = None) -> "_upload.UploadLinkResult":
+        """Fills an upload link with one PUT and no credential. 404 means the link was refused:
+        ask for a new one."""
+        raw = await self._t.aput_link(_upload.check_link_path(link.path), data, content_type=link.content_type, region=region, timeout=600.0)
+        return _upload.parse_result(raw, link)
+
+    async def upload_folder(
+        self,
+        sandbox_id: str,
+        local_dir: str,
+        *,
+        dir: Optional[str] = None,
+        max_part_bytes: Optional[int] = None,
+        region: Optional[str] = None,
+    ) -> "_upload.UploadFolderResult":
+        """Uploads a local folder fast: gzip tar archives of at most 64 MiB, each sent to its own
+        upload link with no credential, unpacked into ``dir`` (default /workspace/project). ``.git``
+        is left out; the server applies the folder's .gitignore files and its secret file rules to
+        every part. Files above 32 MiB are left out and listed in ``too_large``."""
+        max_part = _upload.check_max_part(max_part_bytes)
+        plan = _upload.plan_folder(local_dir)
+        out = _upload.UploadFolderResult(too_large=plan.too_large, not_regular=plan.not_regular)
+        for part, files, size in _upload.pack_parts(plan, max_part):
+            for attempt in range(1, _upload.PART_ATTEMPTS + 1):
+                link = await self.upload_link(sandbox_id, kind="archive", dir=dir, max_bytes=len(part), region=region)
+                try:
+                    out.parts.append(await self.fill_upload_link(link, part, region=region))
+                    break
+                except SandscaleError as e:
+                    if attempt >= _upload.PART_ATTEMPTS or not _upload.retryable(e):
+                        raise
+                    await self._t.asleep(0.5 * attempt)
+            out.files += files
+            out.bytes += size
+        return out
 
     async def stat(self, sandbox_id: str, path: str, *, region: Optional[str] = None) -> FileInfo:
         return FileInfo.from_raw(await self._do(_ops.stat(sandbox_id, path), region))
@@ -707,6 +982,9 @@ class AsyncCommandHandle:
         self._end: Optional[RunEnd] = None
         self._next: Optional[int] = None
         self._result: Optional[RunResult] = None
+        from ._services import _LiveOutput
+
+        self._live = _LiveOutput()
 
     async def output(self) -> AsyncIterator[OutputChunk]:
         async for chunk in self._s.logs(self.sandbox_id, self.run_id, from_chunk=self._next, region=self.region, on_done=self._done):
@@ -715,22 +993,22 @@ class AsyncCommandHandle:
                 self.stderr += chunk.data
             else:
                 self.stdout += chunk.data
+            self._live.arrived(chunk.data)
             yield chunk
 
     def _done(self, end: RunEnd) -> None:
         self._end = end
+        self._live.ended()
 
     async def wait(self, *, on_stdout: Optional[Callback] = None, on_stderr: Optional[Callback] = None) -> RunResult:
         if self._result is not None:
             return self._result
         async for chunk in self.output():
-            callback = on_stderr if chunk.stream == "stderr" else on_stdout
-            if callback is not None:
-                callback(chunk.data)
+            self._live.call(on_stderr if chunk.stream == "stderr" else on_stdout, chunk.data)
         final = self._end.raw if self._end is not None and self._end.exit_code is not None else await self._s.get_run(self.run_id, region=self.region)
         from ._services import _run_result
 
-        self._result = _run_result({**final, "run_id": self.run_id}, self.stdout, self.stderr, True)
+        self._result = _run_result({**final, "run_id": self.run_id}, self.stdout, self.stderr, self._live.streamed)
         return self._result
 
     async def kill(self) -> bool:
@@ -767,6 +1045,12 @@ class AsyncSandboxFiles(_Bound):
 
     async def write_files(self, files: Sequence[Any], *, dir: str = "/workspace") -> Raw:
         return await self._s.write_files(self._id, files, dir=dir, region=self._r)
+
+    async def upload_link(self, **options: Any) -> "_upload.UploadLink":
+        return await self._s.upload_link(self._id, region=self._r, **options)
+
+    async def upload_folder(self, local_dir: str, **options: Any) -> "_upload.UploadFolderResult":
+        return await self._s.upload_folder(self._id, local_dir, region=self._r, **options)
 
     async def list(self, path: str, *, depth: int = 1) -> List[ListEntry]:
         return (await self._s.list_tree(self._id, path, depth=depth, region=self._r)).entries
@@ -850,6 +1134,11 @@ class AsyncSandboxGit(_Bound):
     async def pull_request(self, grant_id: str, branch: str, title: str, *, body: Optional[str] = None, base: Optional[str] = None) -> Raw:
         return await self._s.git_pull_request(self._id, grant_id, branch, title, body=body, base=base, region=self._r)
 
+    async def publish(self, branch: str, title: str, *, grant_id: Optional[str] = None, repository: Optional[str] = None,
+                      dir: Optional[str] = None, message: Optional[str] = None, body: Optional[str] = None, base: Optional[str] = None) -> Raw:
+        return await self._s.git_publish(self._id, branch, title, grant_id=grant_id, repository=repository, dir=dir, message=message,
+                                         body=body, base=base, region=self._r)
+
 
 class AsyncSandboxHandle:
     """One sandbox with its files, commands and sessions, for asyncio."""
@@ -876,6 +1165,9 @@ class AsyncSandboxHandle:
 
     async def is_running(self) -> bool:
         return (await self.refresh()).status == "running"
+
+    async def upload_folder(self, local_dir: str, **options: Any) -> "_upload.UploadFolderResult":
+        return await self.files.upload_folder(local_dir, **options)
 
     async def kill(self) -> None:
         try:

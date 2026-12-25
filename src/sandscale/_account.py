@@ -28,6 +28,23 @@ class Account:
         return seg(self._t.require_org())
 
     # billing
+    def open_source_program(self, *, region: Optional[str] = None) -> Raw:
+        """The open source maintainer program: the organization's applications (status, decision and
+        reason), its live or latest ``program`` term, the ``guide`` ("What we look for") and whether it
+        may apply now (``can_apply``, ``apply_refusal``, ``renewal``). The server decides all of it;
+        applying is a signed-in person's, in the console."""
+        raw = self._t.request("GET", f"/api/v1/orgs/{self._org()}/sandscale/billing/open-source-program", region=region)
+        return raw if isinstance(raw, dict) else {}
+
+    def holiday_boost(self, *, region: Optional[str] = None) -> Raw:
+        """The holiday compute boost: ``open``, ``claimed``, ``can_claim`` and ``reason``, the ``offer``
+        (what a claim gives this organization, with ``before``, the plan's own limits, and ``fine_print``),
+        ``retry_at`` when the reason is ``boost_org_too_new``, and the ``claim`` (hours, used, left, when it ends). The
+        server decides all of it; claiming is a signed-in person's (the Owner), in the console, never an
+        API key's."""
+        raw = self._t.request("GET", f"/api/v1/orgs/{self._org()}/sandscale/billing/holiday-boost", region=region)
+        return raw if isinstance(raw, dict) else {}
+
     def billing(self, *, region: Optional[str] = None) -> Billing:
         """Plan state, the offer in force, the credit balance and the price book."""
         return Billing.from_raw(self._t.request("GET", f"/api/v1/orgs/{self._org()}/sandscale/billing", region=region))

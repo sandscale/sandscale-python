@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Mapping, Optional
+from typing import Any, List, Mapping, Optional
 
 from .models import ListResult, Snapshot, parse_time
 
@@ -142,6 +142,39 @@ class PreviewLink:
             revoke_reason=_s(raw, "revoke_reason"),
             abuse_rule=_s(raw, "abuse_rule"),
             region=region,
+            raw=raw,
+        )
+
+
+@dataclass(kw_only=True)
+class PublicPreviewStatus:
+    """Whether public preview links can be made now. ``available`` is false with ``code`` and
+    ``reason`` when the deployment does not offer them (``public_preview_unavailable``), the plan is
+    Free (``public_preview_not_in_plan``), the organization's switch is off (``public_preview_off``) or, for
+    one sandbox, the box runs a desktop or a terminal (``public_preview_desktop_or_terminal``).
+    ``reserved_ports`` are the ports a public link is never made to."""
+
+    available: bool = False
+    code: Optional[str] = None
+    reason: Optional[str] = None
+    reserved_ports: List[int] = field(default_factory=list)
+    #: The organization's switch (policy reads only).
+    public_links: bool = False
+    updated_by: Optional[str] = None
+    updated_at: Optional[datetime] = None
+    raw: Raw = field(default_factory=dict)
+
+    @classmethod
+    def from_raw(cls, raw: Raw) -> "PublicPreviewStatus":
+        ports = raw.get("reserved_ports")
+        return cls(
+            available=raw.get("available") is True,
+            code=_s(raw, "code"),
+            reason=_s(raw, "reason"),
+            reserved_ports=[p for p in ports if isinstance(p, int)] if isinstance(ports, list) else [],
+            public_links=raw.get("public_links") is True,
+            updated_by=_s(raw, "updated_by"),
+            updated_at=parse_time(raw.get("updated_at")),
             raw=raw,
         )
 

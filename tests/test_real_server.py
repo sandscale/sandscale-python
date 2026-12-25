@@ -1,7 +1,7 @@
 # Copyright 2026 Neural Inverse
 # SPDX-License-Identifier: Apache-2.0
 """Against a real sandbox API only when SANDSCALE_REAL_SERVER is set: the server of
-the source repository's test server (the sandbox API on PostgreSQL, a worker that runs
+sdk/scripts/test-real-server.sh (Keystone's sandbox API on PostgreSQL, a worker that runs
 commands with the host's sh). Paths are below a fresh temporary directory of that host."""
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ import pytest
 
 from sandscale import AsyncSandscale, NotFoundError, Sandscale, SandscaleError
 
-pytestmark = pytest.mark.skipif(not os.environ.get("SANDSCALE_REAL_SERVER"), reason="set SANDSCALE_REAL_SERVER to a test server")
+pytestmark = pytest.mark.skipif(not os.environ.get("SANDSCALE_REAL_SERVER"), reason="set SANDSCALE_REAL_SERVER (sdk/scripts/test-real-server.sh)")
 
 
 def test_sync_handle_against_the_server() -> None:

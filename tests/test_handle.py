@@ -219,3 +219,16 @@ def test_git_on_the_handle(api: MockServer) -> None:
             assert len(await abox.git.grants()) == 1
 
     asyncio.run(main())
+
+
+def test_open_in_sandscale(api: MockServer) -> None:
+    api.json("POST", "/api/v1/sandbox/open", 201, {"sandbox": {"id": "sb-1"}, "dir": "/workspace/app", "clone_run_id": "r1"})
+    assert client(api).sandboxes.open("acme/app", pull_request=42)["clone_run_id"] == "r1"
+
+    async def main() -> None:
+        async with AsyncSandscale(api_key="ssk_test", base_url=api.url, max_retries=0) as sandscale:
+            assert (await sandscale.sandboxes.open("acme/app", ref="main"))["dir"] == "/workspace/app"
+
+    asyncio.run(main())
+    bodies = [r.json() for r in api.requests if r.path == "/api/v1/sandbox/open"]
+    assert bodies == [{"repository": "acme/app", "pull_request": 42}, {"repository": "acme/app", "ref": "main"}]

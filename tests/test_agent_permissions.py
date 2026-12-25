@@ -83,7 +83,7 @@ def test_held_call_and_repeat(api: MockServer, c: Sandscale) -> None:
     api.on("DELETE", "/api/v1/me/mcp-connectors/{}", answer)
     with pytest.raises(ApprovalPendingError) as info:
         c.agent_permissions.revoke_connector("c-1")
-    assert info.value.approval_id == "a-9" and info.value.status == 202 and (info.value.console_url or "").endswith("/a-9")
+    assert info.value.approval_id == "a-9" and info.value.status == 202 and info.value.console_url.endswith("/a-9")
     assert c.transport.request("DELETE", "/api/v1/me/mcp-connectors/c-1", approval_id="a-9")["revoked"] is True
     assert "x-keystone-approval" not in api.requests[0].headers
     assert api.requests[1].headers["x-keystone-approval"] == "a-9"

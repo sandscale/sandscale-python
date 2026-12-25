@@ -131,7 +131,7 @@ def _n(value: Any) -> Optional[int]:
 class FairUseLimit:
     """The ledger's refusal as the server sent it (``limit`` in the answer of a refused start)."""
 
-    #: ``daily_vcpu_hours``, ``vcpu_hours``, ``free_plan``, ``ramp_boxes`` or ``ramp_daily_vcpu_hours``.
+    #: ``daily_vcpu_hours``, ``vcpu_hours``, ``free_plan``, ``ramp_boxes``, ``ramp_daily_vcpu_hours`` or ``ramp_leases`` (a build host lease).
     limit: Optional[str] = None
     plan: Optional[str] = None
     allowed: Optional[int] = None
@@ -195,9 +195,9 @@ class FreeMonthlyLimitError(_FreeLimit):
 
 
 class FreeNewAccountLimitError(_FreeLimit):
-    """429 ``free_new_account_limit``: a new account's boxes or daily vCPU-hours are capped. ``lift`` names what
-    lifts it now: linking a GitHub account older than ``fair_use.lift_github_min_age_days`` days, the only way
-    offered; ``ramp_ends_at`` is when it ends by itself, ``retry_at`` is set for the daily cap."""
+    """429 ``free_new_account_limit``: a new account's boxes, daily vCPU-hours or build host leases are capped. ``lift``
+    names what lifts it now: linking a GitHub account older than ``fair_use.lift_github_min_age_days`` days, the only
+    way offered; ``ramp_ends_at`` is when it ends by itself, ``retry_at`` is set for the daily cap."""
 
     @property
     def lift(self) -> tuple[str, ...]:
@@ -257,6 +257,12 @@ class SandboxWakingError(ServiceUnavailableError):
     """503 ``sandbox_waking``: the sandbox is resuming from a pause; retry after ``retry_after``."""
 
 
+class ImageUpdatingError(ServiceUnavailableError):
+    """503 ``image_updating``: Sandscale is updating the template's image on its sandbox hosts and the
+    host the start was placed on does not have it yet. Nothing was started; start again after
+    ``retry_after`` seconds, or start with ``queue=True``, which waits until a host has it."""
+
+
 class APIConnectionError(SandscaleError):
     """No answer: the connection failed or the call timed out."""
 
@@ -300,6 +306,8 @@ def error_for(status: int, code: str, message: str, **extra: Any) -> SandscaleEr
         cls = RegionError
     elif code == "sandbox_waking":
         cls = SandboxWakingError
+    elif code == "image_updating":
+        cls = ImageUpdatingError
     elif code in _UNAVAILABLE_CODES:
         cls = ServiceUnavailableError
     elif code in _ENTITLEMENT_CODES or code.startswith(("entitlement_", "plan_")) or code.endswith("_not_in_plan"):
@@ -358,6 +366,9 @@ def parse_error(status: int, reason: str, text: str, headers: Mapping[str, str])
             limit = extra["details"].get("limit")
         if isinstance(limit, dict):
             extra["limit"] = limit
+        elif isinstance(limit, str) and isinstance(extra.get("details"), dict):
+            # Build Hosts carries the ledger's refusal flat in details (limit is its name).
+            extra["limit"] = extra["details"]
         det = extra["details"] if isinstance(extra.get("details"), dict) else {}
 
         def pick(key: str) -> Any:
@@ -387,6 +398,11 @@ def parse_error(status: int, reason: str, text: str, headers: Mapping[str, str])
             extra["region_url"] = region_url
     extra.setdefault("request_id", headers.get("X-Request-ID"))
     extra["retry_after"] = retry_after_seconds(headers.get("Retry-After"))
+    if extra["retry_after"] == 0 and isinstance(extra.get("details"), dict):
+        # A refusal that says when to retry in its detail and not in a header (snapshot_batches_busy).
+        secs = extra["details"].get("retry_after_seconds")
+        if isinstance(secs, (int, float)) and not isinstance(secs, bool) and secs > 0:
+            extra["retry_after"] = float(secs)
     return error_for(status, code, message, **extra)
 
 
@@ -431,8 +447,7 @@ def approval_pending(text: str) -> Optional[ApprovalPendingError]:
         return None
     if not isinstance(body, dict) or body.get("code") != "approval_pending" or body.get("decided_by") != "agent_permissions":
         return None
-    err = body.get("error")
-    e: dict[str, Any] = err if isinstance(err, dict) else {}
+    e = body.get("error") if isinstance(body.get("error"), dict) else {}
 
     def s(v: Any) -> Optional[str]:
         return v if isinstance(v, str) and v else None

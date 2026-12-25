@@ -30,8 +30,8 @@ from sandscale import (
     VaultEnvRef,
 )
 
-from .mock_server import MockServer, Recorded, Reply, error_body
-from sandscale._services import shell_command
+from .mock_server import PAUSE, MockServer, Recorded, Reply, error_body
+from sandscale._services import LIVE_MARGIN_SECONDS, shell_command
 
 ORG = "org-1"
 SANDBOX = {"id": "sb-1", "status": "running", "created_at": "2026-11-17T00:00:00Z", "mem_mb": 512, "cpu_count": 1}
@@ -171,11 +171,11 @@ def test_retries_safe_call(api: MockServer, sleeps: list[float]) -> None:
 
 
 def test_never_retries_unsafe_call_or_kill_switch(api: MockServer, sleeps: list[float]) -> None:
-    api.json("POST", "/api/v1/sandbox/instances", 503, error_body("provisioner_unavailable", "busy"))
+    api.json("POST", "/api/v1/sandbox/instances/{}/pause", 503, error_body("provisioner_unavailable", "busy"))
     api.json("GET", "/api/v1/sandbox/instances/{}", 503, error_body("kill_switch_engaged", "stopped"))
     c = make(api, sleeps)
     with pytest.raises(ServerError):
-        c.sandboxes.create()
+        c.sandboxes.pause("x")
     with pytest.raises(KillSwitchError):
         c.sandboxes.get("x")
     assert len(api.requests) == 2
@@ -306,7 +306,7 @@ def test_stop_pause_resume_snapshot(api: MockServer, sleeps: list[float]) -> Non
     c.sandboxes.stop("sb-1")
     assert c.sandboxes.pause("sb-1") == {"id": "sb-1", "status": "paused"}
     assert c.sandboxes.resume("sb-1")["status"] == "running"
-    assert c.sandboxes.snapshot("sb-1", label="l").status == "creating"
+    assert c.sandboxes.snapshot("sb-1", label="l", wait=False).status == "creating"
     assert api.requests[3].json() == {"label": "l"}
     assert [s.id for s in c.sandboxes.list_snapshots("sb-1")] == ["sn-1"]
 
@@ -340,14 +340,14 @@ def test_volumes(api: MockServer, sleeps: list[float]) -> None:
 
 def test_caches(api: MockServer, sleeps: list[float]) -> None:
     api.json("POST", "/api/v1/sandbox/instances/{}/caches/restore", 200, {
-        "cache_id": "c-1", "key": "k", "ecosystem": "npm", "path": "/root/.npm", "hit": True, "saved": False, "exists": True, "size_bytes": 5,
+        "cache_id": "c-1", "key": "k", "ecosystem": "npm", "path": "/root/.npm", "hit": True, "saved": False, "exists": True, "size_bytes": 5, "saved_by": "usr-mate",
     })
     api.json("POST", "/api/v1/sandbox/instances/{}/caches/save", 200, {
         "key": "k", "ecosystem": "npm", "path": "/root/.npm", "hit": False, "saved": False, "exists": True, "size_bytes": 5,
     })
     c = make(api, sleeps)
     r = c.sandboxes.restore_cache("sb-1", ecosystem="npm", lockfile="/workspace/package-lock.json")
-    assert (r.cache_id, r.hit, r.size_bytes) == ("c-1", True, 5)
+    assert (r.cache_id, r.hit, r.size_bytes, r.saved_by) == ("c-1", True, 5, "usr-mate")
     assert api.requests[0].json() == {"ecosystem": "npm", "lockfile": "/workspace/package-lock.json"}
     r = c.sandboxes.save_cache("sb-1", ecosystem="npm", lockfile="/workspace/package-lock.json", path="/root/.npm")
     assert (r.saved, r.exists) == (False, True)
@@ -407,7 +407,8 @@ def test_run_streams_by_run_id(api: MockServer, sleeps: list[float]) -> None:
         "sb-1", ["echo", "hi"], on_stdout=lambda d: out.append("out:" + d), on_stderr=lambda d: out.append("err:" + d)
     )
     assert out == ["out:hi\n", "err:w\n"]
-    assert (res.run_id, res.exit_code, res.stdout, res.stderr, res.streamed) == ("r2", 4, "hi\n", "w\n", True)
+    # Every chunk came with the end at once (as from a server or proxy that held the stream): not streamed.
+    assert (res.run_id, res.exit_code, res.stdout, res.stderr, res.streamed) == ("r2", 4, "hi\n", "w\n", False)
     # No run listing: the run is known by its id.
     assert [r.route for r in api.requests] == ["POST /api/v1/sandbox/instances/{}/exec", "GET /api/v1/sandbox/instances/{}/logs"]
 
@@ -417,7 +418,20 @@ def test_run_reads_the_run_without_a_result_in_done(api: MockServer, sleeps: lis
     api.on("GET", "/api/v1/sandbox/instances/{}/logs", lambda _r, reply: reply.sse([("done", {})]))
     api.json("GET", "/api/v1/sandbox/runs/{}", 200, {"id": "r3", "status": "timed_out", "exit_code": 124, "duration_ms": 9})
     res = make(api, sleeps).sandboxes.run("sb-1", ["sleep", "9"], on_stdout=lambda _d: None)
-    assert (res.run_id, res.exit_code, res.timed_out, res.duration_ms, res.streamed) == ("r3", 124, True, 9, True)
+    assert (res.run_id, res.exit_code, res.timed_out, res.duration_ms, res.streamed) == ("r3", 124, True, 9, False)
+
+
+def test_run_streamed_only_when_output_arrived_before_the_end(api: MockServer, sleeps: list[float]) -> None:
+    chunk = ("chunk", {"chunk_index": 0, "stream": "stdout", "data": "step 1\n"})
+    end = ("done", {"run_id": "r7", "status": "completed", "exit_code": 0})
+    api.json("POST", "/api/v1/sandbox/instances/{}/exec", 202, {"run_id": "r7", "status": "queued"})
+    api.on("GET", "/api/v1/sandbox/instances/{}/logs", lambda _r, reply: reply.sse([chunk, (PAUSE, LIVE_MARGIN_SECONDS + 0.2), end]))
+    live = make(api, sleeps).sandboxes.run("sb-1", "echo step 1", on_stdout=lambda _d: None)
+    assert (live.stdout, live.streamed) == ("step 1\n", True)
+    # Held until the end, a slow callback does not make it look live.
+    api.on("GET", "/api/v1/sandbox/instances/{}/logs", lambda _r, reply: reply.sse([chunk, end]))
+    held = make(api, sleeps).sandboxes.run("sb-1", "echo step 1", on_stdout=lambda _d: time.sleep(LIVE_MARGIN_SECONDS + 0.05))
+    assert (held.stdout, held.streamed) == ("step 1\n", False)
 
 
 def test_run_output_and_command_errors(api: MockServer, sleeps: list[float]) -> None:
@@ -602,6 +616,9 @@ def test_sandscale_refuses_a_us_only_route_for_eu_before_any_request() -> None:
     ]
     c.sandboxes.get("sb", region="eu")
     assert urls[-1] == "https://api.sandscale.dev/api/v1/sandbox/instances/sb?region=eu1"
+    # A snapshot is listed, read and deleted in the region of its sandbox (sandscale/technical-issue#33): not refused.
+    c.snapshots.delete("sn", region="eu")
+    assert urls[-1] == "https://api.sandscale.dev/api/v1/sandbox/snapshots/sn?region=eu1"
 
 
 def test_sandscale_lists_live_regions_through_their_hosts() -> None:
@@ -651,6 +668,17 @@ def test_free_limit_under_details_and_ramp_lift(api: MockServer, sleeps: list[fl
         make(api, sleeps).sandboxes.create(template="builtin:base")
     assert r.value.lift == ("github_account",) and r.value.ramp_ends_at is not None
     assert r.value.fair_use.lift_github_min_age_days == 90
+
+
+def test_lease_ramp_refusal_carries_lift(api: MockServer, sleeps: list[float]) -> None:
+    from sandscale import FreeNewAccountLimitError
+
+    details = {"limit": "ramp_leases", "allowed": 0, "used": 0, "plan": "free", "ramp_ends_at": "2026-12-13T10:00:00Z", "lift": ["github_account"], "lift_github_min_age_days": 90}
+    api.json("POST", f"/api/v1/orgs/{ORG}/build/pools/{{}}/leases", 429, {"error": {"code": "free_new_account_limit", "message": "new", "details": details}})
+    with pytest.raises(FreeNewAccountLimitError) as r:
+        make(api, sleeps).build_hosts.start("p-1")
+    assert r.value.fair_use.limit == "ramp_leases"
+    assert r.value.lift == ("github_account",) and r.value.ramp_ends_at is not None
 
 
 def test_free_already_claimed_and_account_exists(api: MockServer, sleeps: list[float]) -> None:
