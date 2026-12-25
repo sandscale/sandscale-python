@@ -454,7 +454,8 @@ class OutputView:
     def from_raw(cls, raw: Any) -> Optional["OutputView"]:
         if not isinstance(raw, dict):
             return None
-        totals = raw.get("total_lines") if isinstance(raw.get("total_lines"), dict) else {}
+        tl = raw.get("total_lines")
+        totals: dict[str, Any] = tl if isinstance(tl, dict) else {}
         count = raw.get("match_count")
         lines = []
         for item in raw.get("lines") or []:
@@ -509,7 +510,7 @@ class RunOutput:
     #: ``"running"`` or ``"not_kept"`` when there is no output.
     reason: Optional[str] = None
     #: What about the finished run needs attention (empty when nothing does).
-    notices: list = field(default_factory=list)
+    notices: list[Any] = field(default_factory=list)
     #: The view asked for; stdout and stderr are then empty.
     view: Optional[OutputView] = None
 

@@ -281,7 +281,9 @@ def open_web_of(network: Raw) -> Optional[OpenWeb]:
     if not isinstance(ow, dict):
         return None
     limits, usage = _obj(ow.get("limits")), _obj(ow.get("usage"))
-    ints = lambda v: [x for x in v if isinstance(x, int) and not isinstance(x, bool)] if isinstance(v, list) else []  # noqa: E731
+    def ints(v: Any) -> list[int]:
+        return [x for x in v if isinstance(x, int) and not isinstance(x, bool)] if isinstance(v, list) else []
+
     rate = limits.get("new_connections_per_second")
     cap = _num(limits.get("daily_cap_bytes"))
     return OpenWeb(

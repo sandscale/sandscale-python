@@ -447,7 +447,8 @@ def approval_pending(text: str) -> Optional[ApprovalPendingError]:
         return None
     if not isinstance(body, dict) or body.get("code") != "approval_pending" or body.get("decided_by") != "agent_permissions":
         return None
-    e = body.get("error") if isinstance(body.get("error"), dict) else {}
+    err = body.get("error")
+    e: dict[str, Any] = err if isinstance(err, dict) else {}
 
     def s(v: Any) -> Optional[str]:
         return v if isinstance(v, str) and v else None

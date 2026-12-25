@@ -79,7 +79,7 @@ def test_a_refused_batch_keeps_its_code_and_is_retried_only_with_its_own_key(api
         c.sandboxes.create_many(snapshot_id="snap-1", count=8)
     assert busy.value.code == "snapshot_batches_busy" and busy.value.retry_after == 60
     keys = {r.headers.get("idempotency-key") for r in api.requests}
-    assert len(keys) == 1 and next(iter(keys)).startswith("batch-")
+    assert len(keys) == 1 and (next(iter(keys)) or "").startswith("batch-")
     api.json("POST", "/api/v1/sandbox/batches", 409, error_body("snapshot_not_ready", "the snapshot is not ready (creating)"))
     with pytest.raises(ConflictError) as not_ready:
         client(api).sandboxes.create_many(snapshot_id="snap-1", count=2)

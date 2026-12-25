@@ -36,7 +36,8 @@ def fan_routes(api: MockServer, execs: list[str]) -> None:
     def exec_(req: Any, reply: Any) -> None:
         box = req.path.split("/")[5]
         if box == "theirs":
-            return reply.json(404, error_body("sandbox_not_found", "sandbox instance not found"))
+            reply.json(404, error_body("sandbox_not_found", "sandbox instance not found"))
+            return
         body = req.json()
         assert body["wait"] is False
         execs.append(f"{box}:{body['command'][-1]}")
@@ -45,9 +46,11 @@ def fan_routes(api: MockServer, execs: list[str]) -> None:
     def run(req: Any, reply: Any) -> None:
         rid = req.path.split("/")[5]
         if rid == "r-theirs":
-            return reply.json(404, error_body("not_found", "run not found"))
+            reply.json(404, error_body("not_found", "run not found"))
+            return
         if rid == "r-slow":
-            return reply.json(200, {"id": rid, "instance_id": "slow", "status": "running"})
+            reply.json(200, {"id": rid, "instance_id": "slow", "status": "running"})
+            return
         reply.json(200, {"id": rid, "instance_id": rid[2:], "finished_at": "2026-12-20T10:00:00Z"})
 
     def output(req: Any, reply: Any) -> None:

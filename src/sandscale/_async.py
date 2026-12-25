@@ -100,7 +100,7 @@ class AsyncTransport(Transport):
                 out.append(name)
         return out
 
-    async def request(
+    async def request(  # type: ignore[override]
         self,
         method: str,
         path: str,

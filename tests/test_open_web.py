@@ -3,7 +3,7 @@
 from sandscale._capabilities import open_web_of
 
 
-def test_open_web_read_as_given():
+def test_open_web_read_as_given() -> None:
     ow = open_web_of({"open_web": {
         "offered": False, "reason": "open_web_disabled", "kill_switch": "cell", "plan": "team",
         "limits": {"mbps": 200, "max_connections": 512, "new_connections_per_second": 10, "daily_cap_bytes": 26843545600},
@@ -15,11 +15,11 @@ def test_open_web_read_as_given():
     assert ow.ports == [80, 443] and ow.mail_ports_blocked == [25, 465, 587, 2525]
 
 
-def test_open_web_absent_for_keystone():
+def test_open_web_absent_for_keystone() -> None:
     assert open_web_of({"options": []}) is None
 
 
-def test_open_web_organization_switch_standing_and_month():
+def test_open_web_organization_switch_standing_and_month() -> None:
     ow = open_web_of({"open_web": {
         "offered": False, "reason": "open_web_off_by_organization", "organization_switch": "off", "plan": "pro",
         "requirements": ["a paid plan", 3],

@@ -117,7 +117,7 @@ def test_create_without_a_key_gets_its_own_the_same_on_every_retry(api: MockServ
     with pytest.raises(ServerError):
         c.sandboxes.create()
     keys = [r.headers.get("idempotency-key") for r in api.requests]
-    assert len(keys) > 1 and len(set(keys)) == 1 and keys[0].startswith("create-")
+    assert len(keys) > 1 and len(set(keys)) == 1 and (keys[0] or "").startswith("create-")
     with pytest.raises(ServerError):
         c.sandboxes.create()
     assert api.requests[len(keys)].headers.get("idempotency-key") != keys[0]
