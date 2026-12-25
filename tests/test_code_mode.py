@@ -51,7 +51,8 @@ def make(api: MockServer, **kw: Any) -> Sandscale:
 
 
 def op(ns: str, fn: str) -> dict[str, Any]:
-    return next(o for o in OPERATIONS if o["ns"] == ns and o["fn"] == fn)
+    found: dict[str, Any] = next(o for o in OPERATIONS if o["ns"] == ns and o["fn"] == fn)
+    return found
 
 
 # The typed API ---------------------------------------------------------------------------------

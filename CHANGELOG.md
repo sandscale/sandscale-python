@@ -3,6 +3,30 @@
 
 # Changelog
 
+## 1.2.0 - 2026-12-26
+
+New methods; nothing existing changed shape. Compute activity needs Sandscale server 67.13.29c
+or later.
+
+- Compute activity per UTC day with the vCPU-hours each day used (`sandboxes.compute_activity`,
+  `scope` `me` or `organization`).
+- Network: the network service (`network`), private networks (`private_networks`, and
+  `sandboxes.join_private_network` / `leave_private_network`), the network of a sandbox and its
+  refused hosts (`sandboxes.network`, `add_hosts`, `remove_host`) and the organization egress
+  policy (`egress`).
+- Parallel work: many boxes at once (`sandboxes.create_many`) and `parallel` for fan out, wait and
+  test shards.
+- Bytes: downloads, event streams and uploads (`blobs`).
+- Sandbox services (`sandboxes.services`, `set_services`), opening a sandbox (`open`), waiting for a
+  restore (`wait_restored`), publishing through git (`git_publish`) and the repositories a source
+  connection offers (`source_available_repositories`).
+- Public preview status and policy (`public_preview_status`, `public_preview_policy`,
+  `set_public_preview`).
+- Issue trackers and Discord from a sandbox (`issue_trackers`, `link_issue`, `issue_links`,
+  `unlink_issue`, `discord_connections`, `discord_channels`, `post_discord_message`).
+- Build hosts: run commands on a lease host in the background and read their output.
+- Workstations: a wake answers `waking` instead of timing out (`wake`).
+
 ## 1.1.0 - 2026-12-13
 
 New methods; nothing existing changed shape.

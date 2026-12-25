@@ -29,7 +29,8 @@ class AgentPermissions:
         return list(raw.get("approvals") or [])
 
     def approval(self, approval_id: str) -> Raw:
-        """One agent request: the route, a redacted preview, why it waits and its state."""
+        """One agent request: the route, its ``title`` in words (when the action catalogue names
+        it), a redacted preview, why it waits and its state."""
         return self._t.request("GET", f"/api/v1/me/agent-approvals/{seg(approval_id)}") or {}
 
     def approve(self, approval_id: str) -> Raw:

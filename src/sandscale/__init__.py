@@ -25,6 +25,7 @@ import httpx
 
 from ._account import Account
 from ._agent_permissions import AgentPermissions
+from ._network import Network, NetworkDefaults, NetworkSettings
 from ._api import Api, ApiArgumentError, ApiFunction, ApiNamespace
 from ._code import (
     ApiErrorInfo,
@@ -44,10 +45,26 @@ from ._code import (
 from ._call import call as _call, operations
 from ._capabilities import Capabilities, capabilities as _capabilities
 from ._builtin import BUILTIN_TEMPLATES
+from ._blobs import Blobs, InvoiceDownload, StreamEvent
 from ._admin import Policy, Snapshots, Templates, Traces, Webhooks, verify_webhook_signature
+from ._egress import EffectiveEgress, Egress, EgressPolicy, EgressPush, EgressRule, ProjectEgressPolicy
 from ._compute import AgentCloud, LabHosts
 from ._objects import Objects
+from ._parallel import BoxRun, CreateManyResult, Parallel, QueuedStart, RunsResult, Shard, ShardResult
+from ._workspace_runs import WorkspaceExecResult, WorkspaceRun, WorkspaceRunOutput, WorkspaceRunStart
+from ._privnet import (
+    PrivateNetwork,
+    PrivateNetworkList,
+    PrivateNetworkMember,
+    PrivateNetworkMembership,
+    PrivateNetworkPolicy,
+    PrivateNetworks,
+    PrivateService,
+    PrivateServiceRef,
+    PrivateServices,
+)
 from ._services import BuildHosts, Caches, ProcessInfo, ProcessLogs, ProcessStart, Sandboxes, Volumes, Workspaces, Workstations
+from ._upload import UploadFolderResult, UploadLink, UploadLinkResult
 from ._transport import DEFAULT_BASE_URL, SANDSCALE_REGION_URLS, TokenSource, Transport
 from ._version import VERSION
 from .errors import (
@@ -74,6 +91,7 @@ from .errors import (
     RegionError,
     SandscaleError,
     SandboxWakingError,
+    ImageUpdatingError,
     ServerError,
     ServiceUnavailableError,
 )
@@ -117,6 +135,7 @@ from .admin_models import (
     PlanState,
     PortExposure,
     PreviewLink,
+    PublicPreviewStatus,
     RegionInfo,
     SandboxPolicy,
     SandboxSshCertificate,
@@ -141,10 +160,16 @@ from .admin_models import (
     WorkspaceApp,
     WorkspaceBackup,
 )
+from ._lifecycle import END_RESTORE_FAILED, SANDBOX_RESTORING
 from .models import (
+    SandboxRestore,
     DependencyCache,
     CacheResult,
     ActivityDay,
+    ComputeActivity,
+    ComputeActivityDay,
+    ComputeActivityGroup,
+    ComputeKind,
     ConnectInfo,
     FileEntry,
     Fork,
@@ -156,6 +181,10 @@ from .models import (
     OutputChunk,
     Pool,
     RegionPage,
+    RepoCacheResult,
+    RepoCheckout,
+    BatchStart,
+    SnapshotBatch,
     RunEnd,
     BatchCommandResult,
     BatchResult,
@@ -213,6 +242,8 @@ class Sandscale:
             http_client=http_client,
         )
         self.sandboxes = Sandboxes(self.transport)
+        #: Many boxes in one call, one command on many boxes, one wait for many runs, test shards.
+        self.parallel = Parallel(self.transport, self.sandboxes)
         #: Persistent volumes; attach them with ``sandboxes.attach_volume``.
         self.volumes = Volumes(self.transport)
         #: Dependency caches; restore and save them with ``sandboxes.restore_cache`` and ``save_cache``.
@@ -221,15 +252,23 @@ class Sandscale:
         #: Workstations: Remote Desktop into one (``remote_desktop``).
         self.workstations = Workstations(self.transport)
         self.build_hosts = BuildHosts(self.transport, self.workspaces)
+        #: The Network service: what boxes may reach and why.
+        self.network = Network(self.transport)
         self.snapshots = Snapshots(self.transport)
         self.templates = Templates(self.transport)
         self.policy = Policy(self.transport)
+        #: The organization's and its projects' egress policy (Enterprise).
+        self.egress = Egress(self.transport)
         self.webhooks = Webhooks(self.transport)
         self.traces = Traces(self.transport)
+        #: Private networks between sandboxes: the ones you see, kill and lift, and the setting.
+        self.private_networks = PrivateNetworks(self.transport)
         self.objects = Objects(self.transport)
         self.lab_hosts = LabHosts(self.transport)
         self.agent_cloud = AgentCloud(self.transport)
         self.account = Account(self.transport)
+        #: Downloads, event streams and uploads of bytes: audit exports, invoices, logs, build artifacts.
+        self.blobs = Blobs(self.transport)
         #: AI agent connections, what each may do, and their requests waiting for the person.
         self.agent_permissions = AgentPermissions(self.transport)
         #: Code mode tasks (``execute`` starts one).
@@ -322,8 +361,35 @@ class Sandscale:
 
 
 __all__ = [
+    "END_RESTORE_FAILED",
+    "SANDBOX_RESTORING",
+    "SandboxRestore",
+    "UploadFolderResult",
+    "UploadLink",
+    "UploadLinkResult",
+    "Blobs",
+    "InvoiceDownload",
+    "StreamEvent",
     "AgentPermissions",
+    "Network",
+    "NetworkDefaults",
+    "NetworkSettings",
     "ApprovalPendingError",
+    "PrivateNetwork",
+    "PrivateNetworkList",
+    "PrivateNetworkMember",
+    "PrivateNetworkMembership",
+    "PrivateNetworkPolicy",
+    "PrivateNetworks",
+    "PrivateService",
+    "PrivateServiceRef",
+    "PrivateServices",
+    "Egress",
+    "EgressPolicy",
+    "EgressPush",
+    "EgressRule",
+    "EffectiveEgress",
+    "ProjectEgressPolicy",
     "AsyncCommandHandle",
     "AsyncSandboxes",
     "AsyncSandboxHandle",
@@ -381,9 +447,20 @@ __all__ = [
     "Sandscale",
     "BUILTIN_TEMPLATES",
     "Sandboxes",
+    "Parallel",
+    "QueuedStart",
+    "CreateManyResult",
+    "BoxRun",
+    "RunsResult",
+    "Shard",
+    "ShardResult",
     "Volumes",
     "Caches",
     "Workspaces",
+    "WorkspaceExecResult",
+    "WorkspaceRun",
+    "WorkspaceRunOutput",
+    "WorkspaceRunStart",
     "Workstations",
     "BuildHosts",
     "Transport",
@@ -421,9 +498,17 @@ __all__ = [
     "RunOutput",
     "RunResult",
     "Sandbox",
+    "RepoCheckout",
+    "BatchStart",
+    "SnapshotBatch",
+    "RepoCacheResult",
     "Snapshot",
     "SandboxActivity",
     "ActivityDay",
+    "ComputeActivity",
+    "ComputeActivityDay",
+    "ComputeActivityGroup",
+    "ComputeKind",
     "Fork",
     "ForkChild",
     "ForkNotice",
@@ -450,6 +535,7 @@ __all__ = [
     "AgentCloud",
     "verify_webhook_signature",
     "SandboxWakingError",
+    "ImageUpdatingError",
     "ServiceUnavailableError",
     "AccessKey",
     "AgentTask",
@@ -477,6 +563,7 @@ __all__ = [
     "PlanState",
     "PortExposure",
     "PreviewLink",
+    "PublicPreviewStatus",
     "RegionInfo",
     "SandboxPolicy",
     "SandboxSshCertificate",

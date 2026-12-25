@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import re
 import threading
+import time
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Optional
@@ -56,10 +57,16 @@ class Reply:
         self._h.send_header("Connection", "close")
         self._h.end_headers()
         for event, data in events:
+            if event == PAUSE:
+                time.sleep(data)
+                continue
             self._h.wfile.write(f"event: {event}\ndata: {json.dumps(data)}\n\n".encode())
             self._h.wfile.flush()
         self._h.close_connection = True
 
+
+#: An sse() event that waits its data in seconds before the next one.
+PAUSE = "_pause"
 
 Handler = Callable[[Recorded, Reply], None]
 

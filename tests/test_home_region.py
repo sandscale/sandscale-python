@@ -1,7 +1,6 @@
 # Copyright 2026 Neural Inverse
 # SPDX-License-Identifier: Apache-2.0
-"""A call that names no region is sent once to the home region a 421 wrong_region answer names
-and the client remembers it."""
+"""A call that names no region is sent once to the home region a 421 wrong_region answer names, and the client remembers it."""
 
 from __future__ import annotations
 

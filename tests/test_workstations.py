@@ -43,3 +43,25 @@ def test_remote_desktop_refusal_is_an_error(api: MockServer) -> None:
     with pytest.raises(SandscaleError) as e:
         Sandscale(api_key="ssk_test", base_url=api.url, org_id="org-1").workstations.remote_desktop("w1")
     assert e.value.code == "person_required"
+
+
+def test_wake_waits_while_the_workstation_wakes(api: MockServer) -> None:
+    reads: list[int] = []
+
+    def get(req: Recorded, reply: Reply) -> None:
+        reads.append(1)
+        reply.json(200, {"id": "w1", "state": "waking" if len(reads) < 2 else "running"})
+
+    api.json("POST", "/api/v1/workstations/{}/wake", 202, {"id": "w1", "state": "waking"})
+    api.on("GET", "/api/v1/workstations/{}", get)
+    c = Sandscale(api_key="ssk_test", base_url=api.url, org_id="org-1")
+    slept: list[float] = []
+    c.transport.sleep = slept.append
+    out = c.workstations.wake("w1")
+    assert out["state"] == "running" and len(reads) == 2 and slept == [5.0, 5.0]
+
+
+def test_wake_without_wait_answers_the_waking_workstation(api: MockServer) -> None:
+    api.json("POST", "/api/v1/workstations/{}/wake", 202, {"id": "w1", "state": "waking"})
+    out = Sandscale(api_key="ssk_test", base_url=api.url, org_id="org-1").workstations.wake("w1", wait=False)
+    assert out["state"] == "waking"

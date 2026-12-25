@@ -7,7 +7,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "sandscale"
-version = "1.1.0"
+version = "1.2.0"
 description = "Sandscale Python SDK: sandboxes, workspaces and build hosts over the Sandscale API"
 readme = "README.md"
 license = "Apache-2.0"
@@ -39,7 +39,7 @@ langchain = [
 ]
 # sandscale.integrations.openai_agents: a sandbox client for the OpenAI Agents SDK's SandboxAgent.
 openai-agents = [
-    "openai-agents>=0.26",
+    "openai-agents>=0.26,<0.28",  # 0.28 removed agents.sandbox.session.runtime_helpers.RESOLVE_WORKSPACE_PATH_HELPER
 ]
 dev = [
     "pytest>=7.0",

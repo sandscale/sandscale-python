@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import time
 from datetime import datetime, timezone
 from typing import Any, Iterator
 
@@ -20,7 +21,9 @@ from sandscale import (
     NoncurrentVersionExpiration,
     NotFoundError,
     PermissionDeniedError,
+    PrivateService,
     SandboxWakingError,
+    ImageUpdatingError,
     Sandscale,
     ServerError,
     ServiceUnavailableError,
@@ -94,6 +97,20 @@ def test_ports_and_preview_links(api: MockServer, c: Sandscale) -> None:
     assert [x.id for x in c.sandboxes.list_preview_links("sb")] == ["l1"]
     c.sandboxes.revoke_preview_link("sb", "l1")
     assert last(api).path == "/api/v1/sandbox/instances/sb/preview-links/l1"
+
+
+def test_public_preview(api: MockServer, c: Sandscale) -> None:
+    api.json("GET", "/api/v1/sandbox/instances/{}/preview-links", 200, {"preview_links": [], "visibilities": ["team"],
+             "public": {"available": False, "code": "public_preview_desktop_or_terminal", "reason": "desktop", "reserved_ports": [22, 5900]}})
+    api.json("GET", "/api/v1/sandbox/policy/public-preview", 200, {"public_links": False, "available": False, "code": "public_preview_off", "reserved_ports": [22]})
+    api.json("PUT", "/api/v1/sandbox/policy/public-preview", 200, {"public_links": True, "available": True, "reserved_ports": [22], "updated_at": "2026-12-20T00:00:00Z"})
+    st = c.sandboxes.public_preview_status("sb")
+    assert (st.available, st.code, st.reserved_ports) == (False, "public_preview_desktop_or_terminal", [22, 5900])
+    pol = c.sandboxes.public_preview_policy()
+    assert (pol.public_links, pol.available, pol.code) == (False, False, "public_preview_off")
+    on = c.sandboxes.set_public_preview(True)
+    assert last(api).json() == {"public_links": True}
+    assert on.public_links and on.available and on.updated_at is not None
 
 
 def test_ssh(api: MockServer, c: Sandscale) -> None:
@@ -173,6 +190,50 @@ def test_policy(api: MockServer, c: Sandscale) -> None:
     assert last(api).json() == {"max_exec_time_sec": 120, "max_mem_mb": 2048, "egress_allowlist": ["a.test"], "egress_presets": []}
     c.policy.set(hibernation="off")
     assert last(api).json() == {"hibernation": "off"}
+
+
+# --- private networks ------------------------------------------------------------------------
+
+
+def test_private_networks(api: MockServer, c: Sandscale) -> None:
+    api.json("POST", "/api/v1/sandbox/instances", 201, {"id": "sb", "status": "running"})
+    api.json("POST", "/api/v1/sandbox/instances/{}/fork", 200, {"id": "f", "status": "done", "started": 1, "children": []})
+    api.json("POST", "/api/v1/sandbox/instances/{}/private-network", 200, {"sandbox_id": "sb", "network_id": "u:me", "scope": "own_boxes", "joined_at": "2026-12-01T00:00:00Z"})
+    api.json("DELETE", "/api/v1/sandbox/instances/{}/private-network", 200, {"sandbox_id": "sb"})
+    api.json("GET", "/api/v1/sandbox/instances/{}/services", 200, {"sandbox_id": "sb", "services": [], "reaches": [{"names": ["db.me.internal"], "address": "127.77.0.1", "port": 5432, "sandbox_id": "sb2"}]})
+    api.json("PUT", "/api/v1/sandbox/instances/{}/services", 200, {"sandbox_id": "sb", "services": [{"name": "api", "port": 8080}], "reaches": []})
+    member = {"sandbox_id": "sb", "status": "running", "services": [{"name": "db", "port": 5432}], "bytes_in_today": 2048, "bytes_out_today": 10}
+    api.json("GET", "/api/v1/sandbox/private-networks", 200, {"organization_killed": False, "networks": [{"network_id": "u:me", "scope": "own_boxes", "killed": False, "members": [member]}]})
+    api.json("GET", "/api/v1/sandbox/private-networks/{}", 200, {"network_id": "u:me", "scope": "own_boxes", "killed": True, "members": []})
+    for method in ("POST", "DELETE"):
+        api.json(method, "/api/v1/sandbox/private-networks/{}/kill", 200, {})
+        api.json(method, "/api/v1/sandbox/private-networks:kill-all", 200, {})
+    pol = {"mode": "own_boxes", "wider_peers": False, "projects": {"p1": "off"}, "plan_scope": "own_boxes", "available": True}
+    api.json("GET", "/api/v1/sandbox/policy/private-network", 200, pol)
+    api.json("PUT", "/api/v1/sandbox/policy/private-network", 200, pol)
+
+    c.sandboxes.create(private_network=True, services=[PrivateService(name="db", port=5432), {"name": "api", "port": 8080}])
+    assert last(api).json() == {"private_network": True, "services": [{"name": "db", "port": 5432}, {"name": "api", "port": 8080}]}
+    c.sandboxes.fork("sb", 2, private_network=False)
+    assert last(api).json() == {"count": 2, "private_network": False}
+    m = c.sandboxes.join_private_network("sb")
+    assert (m.network_id, m.scope, m.joined_at is not None) == ("u:me", "own_boxes", True)
+    assert c.sandboxes.leave_private_network("sb").network_id is None
+    reach = c.sandboxes.services("sb").reaches[0]
+    assert (reach.names, reach.address, reach.port, reach.sandbox_id) == (["db.me.internal"], "127.77.0.1", 5432, "sb2")
+    got = c.sandboxes.set_services("sb", [{"name": "api", "port": 8080}])
+    assert last(api).json() == {"services": [{"name": "api", "port": 8080}]} and got.services == [PrivateService(name="api", port=8080)]
+    nets = c.private_networks.list()
+    assert nets.networks[0].members[0].bytes_in_today == 2048 and nets.networks[0].members[0].services[0].name == "db"
+    assert c.private_networks.get("u:me").killed
+    c.private_networks.kill("u:me", reason="incident")
+    assert last(api).json() == {"reason": "incident"}
+    c.private_networks.lift("u:me")
+    c.private_networks.kill_all()
+    c.private_networks.lift_all()
+    assert c.private_networks.get_policy().plan_scope == "own_boxes"
+    p = c.private_networks.set_policy("own_boxes", projects={"p1": "off"})
+    assert last(api).json() == {"mode": "own_boxes", "wider_peers": False, "projects": {"p1": "off"}} and p.projects == {"p1": "off"}
 
 
 # --- webhooks --------------------------------------------------------------------------------
@@ -297,6 +358,73 @@ def test_sandbox_activity(api: MockServer, c: Sandscale) -> None:
     assert [(d.date, d.count) for d in a.days] == [("2026-11-20", 2), ("2026-11-23", 3)]
 
 
+COMPUTE_ACTIVITY = {
+    "from": "2026-12-01",
+    "to": "2026-12-24",
+    "scope": "organization",
+    "scopes": ["me", "organization"],
+    "kinds": [{"kind": "sandbox_command", "group": "sandboxes", "label": "sandbox commands"}],
+    "groups": [
+        {
+            "id": "all",
+            "label": "All",
+            "total": 5,
+            "vcpu_hours": 1.5,
+            "headline": "5 compute actions in the last 24 days, by everyone",
+            "busiest": {"date": "2026-12-20", "count": 3, "text": "3 actions on Dec 20"},
+            "days": [{"date": "2026-12-20", "count": 3, "kinds": {"sandbox_command": 3}, "vcpu_hours": 1.25, "summary": "3 sandbox commands, 1.3 vCPU-hours"}],
+        },
+        {"id": "workspaces", "label": "Workspaces", "total": 0, "vcpu_hours": 0, "headline": "none", "days": []},
+    ],
+}
+
+
+def test_sandbox_compute_activity(api: MockServer, c: Sandscale) -> None:
+    api.json("GET", "/api/v1/sandbox/compute-activity", 200, COMPUTE_ACTIVITY)
+    a = c.sandboxes.compute_activity(days=24, scope="organization")
+    q = last(api).query
+    assert q["days"] == "24" and q["scope"] == "organization"
+    assert (a.from_, a.to, a.scope, a.scopes) == ("2026-12-01", "2026-12-24", "organization", ["me", "organization"])
+    assert [(k.kind, k.group, k.label) for k in a.kinds] == [("sandbox_command", "sandboxes", "sandbox commands")]
+    g = a.groups[0]
+    assert (g.id, g.total, g.vcpu_hours, g.busiest) == ("all", 5, 1.5, {"date": "2026-12-20", "count": 3, "text": "3 actions on Dec 20"})
+    d = g.days[0]
+    assert (d.date, d.count, d.kinds, d.vcpu_hours, d.summary) == ("2026-12-20", 3, {"sandbox_command": 3}, 1.25, "3 sandbox commands, 1.3 vCPU-hours")
+    assert a.groups[1].busiest is None and a.groups[1].days == []
+
+
+def test_sandbox_compute_activity_defaults_leave_the_query_out(api: MockServer, c: Sandscale) -> None:
+    api.json("GET", "/api/v1/sandbox/compute-activity", 200, {**COMPUTE_ACTIVITY, "scope": "me", "scopes": ["me"]})
+    a = c.sandboxes.compute_activity()
+    assert "days" not in last(api).query and "scope" not in last(api).query
+    assert a.scope == "me"
+
+
+def test_sandbox_compute_activity_organization_refused_for_a_member(api: MockServer, c: Sandscale) -> None:
+    api.json("GET", "/api/v1/sandbox/compute-activity", 403, error_body("forbidden", "The organization's compute activity is for its Owners and Administrators."))
+    with pytest.raises(PermissionDeniedError) as e:
+        c.sandboxes.compute_activity(scope="organization")
+    assert e.value.code == "forbidden" and e.value.status == 403
+
+
+def test_sandbox_network_hosts(api: MockServer, c: Sandscale) -> None:
+    api.json(
+        "POST",
+        "/api/v1/sandbox/instances/{}/network/hosts",
+        200,
+        {"added": ["huggingface.co"], "already_in_force": ["registry.npmjs.org"], "applied": True,
+         "refused": [{"host": "10.0.0.1", "code": "host_invalid", "reason": "an IP address"}]},
+    )
+    r = c.sandboxes.add_hosts("sb", ["huggingface.co", "registry.npmjs.org", "10.0.0.1"])
+    assert api.requests[0].json() == {"hosts": ["huggingface.co", "registry.npmjs.org", "10.0.0.1"]}
+    assert r["added"] == ["huggingface.co"] and r["refused"][0]["code"] == "host_invalid"
+    api.json("GET", "/api/v1/sandbox/instances/{}/network", 200, {"sandbox_id": "sb", "mode": "allowlist", "added": []})
+    assert c.sandboxes.network("sb")["mode"] == "allowlist"
+    api.json("DELETE", "/api/v1/sandbox/instances/{}/network/hosts/{}", 204)
+    c.sandboxes.remove_host("sb", "huggingface.co")
+    assert last(api).path == "/api/v1/sandbox/instances/sb/network/hosts/huggingface.co"
+
+
 def test_traces(api: MockServer, c: Sandscale) -> None:
     summary = {"trace_id": TID, "start_time": "2026-11-18T00:00:00Z", "end_time": "2026-11-18T00:00:02Z", "duration_ms": 2000,
                "spans": 2, "errors": 0, "sandboxes": ["sb"], "vcpu_hours": 0.5, "usd": 0.01, "status": "ok"}
@@ -419,6 +547,28 @@ def test_workspace_lifecycle(api: MockServer, c: Sandscale) -> None:
     assert last(api).method == "DELETE" and last(api).path.endswith("/workspaces/w1")
 
 
+def test_workspace_exec_and_background_runs(api: MockServer, c: Sandscale) -> None:
+    api.json("POST", "/api/v1/orgs/{}/workspaces/{}/exec", 200, {"exit_code": 0, "stdout": "ok\n", "stderr": "", "duration_ms": 4})
+    r = c.workspaces.exec("w1", ["true"])
+    assert last(api).json() == {"command": ["true"]} and r.exit_code == 0 and r.stdout == "ok\n"
+    api.json("POST", "/api/v1/orgs/{}/workspaces/{}/exec", 202, {"run_id": "r1", "workspace_id": "w1", "state": "running", "timeout_sec": 1800})
+    st = c.workspaces.exec_background("w1", ["make"], timeout=1800)
+    assert last(api).json() == {"command": ["make"], "timeout_sec": 1800, "wait": False} and st.run_id == "r1" and st.state == "running"
+    api.json("GET", "/api/v1/orgs/{}/workspaces/{}/runs/{}/output", 200, {
+        "running": False, "run": {"run_id": "r1", "state": "exited", "exit_code": 2},
+        "view": {"kind": "errors", "stream": "both", "lines": [{"stream": "stdout", "n": 3, "text": "main.go:1: x", "match": True}],
+                 "total_lines": {"stdout": 3, "stderr": 0}, "match_count": 1, "truncated": False}})
+    out = c.workspaces.run_output("w1", "r1", view="errors", max_matches=5, wait=20)
+    assert last(api).query == {"view": "errors", "max_matches": "5", "wait": "20"} and last(api).path.endswith("/runs/r1/output")
+    assert out.run.state == "exited" and out.run.exit_code == 2 and not out.running and out.view is not None and out.view.match_count == 1
+    api.json("POST", "/api/v1/orgs/{}/workspaces/{}/runs/{}/stop", 200, {"run_id": "r1", "stopped": False, "already_ended": True})
+    assert c.workspaces.stop_run("w1", "r1") is False
+    with pytest.raises(ValueError):
+        c.workspaces.exec_background("w1", [])
+    with pytest.raises(ValueError):
+        c.workspaces.run_output("w1", "r1", lines=5)
+
+
 def test_workspace_open_backups_apps(api: MockServer, c: Sandscale) -> None:
     api.json("GET", "/api/v1/orgs/{}/workspaces/{}/open", 200, {"ide": "vscode", "kind": "deeplink", "url": "vscode://x", "ssh_host": "h", "folder": "/home", "requires": ["config-ssh"]})
     backup = {"id": "bk1", "workspace_id": "w1", "type": "snapshot", "status": "completed", "size": 10, "checksum": "ab"}
@@ -473,6 +623,49 @@ def test_build_host_lease_operations(api: MockServer, c: Sandscale) -> None:
     assert c.build_hosts.list_pool_caches("p")[0].entries[0].key == "k"
     c.build_hosts.purge_pool_cache("p", "npm")
     assert last(api).path == f"/api/v1/orgs/{ORG}/build/pools/p/caches/npm"
+
+
+def test_build_host_lease_exec_and_output(api: MockServer, c: Sandscale) -> None:
+    def exec_(req, reply) -> None:  # type: ignore[no-untyped-def]
+        if req.json().get("wait") is False:
+            reply.json(202, {"run_id": "r2", "lease_id": "l1", "state": "started", "background": True, "run": {"id": "r2", "lease_id": "l1", "state": "started"}})
+        else:
+            reply.json(200, {"run_id": "r1", "lease_id": "l1", "exit_code": 2, "stdout": "ok\n", "stderr": "FAIL\n", "duration_ms": 9, "run": {"id": "r1", "state": "finished", "exit_code": 2}})
+
+    api.on("POST", "/api/v1/orgs/{}/build/leases/{}/exec", exec_)
+    api.json(
+        "GET",
+        "/api/v1/orgs/{}/build/leases/{}/runs/{}/output",
+        200,
+        {"run": {"id": "r2", "state": "finished", "exit_code": 1}, "running": False, "log_stored": False, "note": "output not stored (log_scrub_unavailable)", "view": {"kind": "errors", "stream": "log", "lines": [{"stream": "log", "n": 3, "text": "FAIL pkg/b"}]}},
+    )
+    res = c.build_hosts.exec("l1", ["go", "test", "./..."], cwd="src", timeout_sec=60)
+    assert (res.run_id, res.exit_code, res.stdout, res.stderr) == ("r1", 2, "ok\n", "FAIL\n") and res.run is not None and res.run.state == "finished"
+    assert last(api).json() == {"command": ["go", "test", "./..."], "cwd": "src", "timeout_sec": 60}
+    run = c.build_hosts.exec_background("l1", ["make"])
+    assert (run.id, run.state) == ("r2", "started") and last(api).json() == {"command": ["make"], "wait": False}
+    out = c.build_hosts.run_output("l1", "r2", view="errors")
+    assert last(api).query == {"view": "errors"}
+    assert not out.running and out.run.exit_code == 1 and out.view is not None and out.view.lines[0].text == "FAIL pkg/b"
+    assert out.log_stored is False and out.note == "output not stored (log_scrub_unavailable)"
+    with pytest.raises(ValueError):
+        c.build_hosts.exec("l1", [])
+
+
+def test_build_host_lease_exec_outlasts_the_client_request_timeout(api: MockServer) -> None:
+    """A waited lease exec lasts as long as its command (the server's default is 60 s, the client's own request timeout too)."""
+
+    def slow(_req, reply) -> None:  # type: ignore[no-untyped-def]
+        time.sleep(0.5)
+        reply.json(200, {"run_id": "r1", "lease_id": "l1", "exit_code": 0, "stdout": "done\n"})
+
+    api.on("POST", "/api/v1/orgs/{}/build/leases/{}/exec", slow)
+    client = Sandscale(api_key="ssk_test", base_url=api.url, org_id=ORG, region="us", region_urls={"us": api.url}, timeout=0.1)
+    try:
+        assert client.build_hosts.exec("l1", ["make"]).stdout == "done\n"
+        assert client.build_hosts.exec("l1", ["make"], timeout_sec=5).stdout == "done\n"
+    finally:
+        client.close()
 
 
 def test_lab_hosts(api: MockServer, c: Sandscale) -> None:
@@ -736,3 +929,32 @@ def test_lease_and_vault_limits_are_limit_errors(api: MockServer, c: Sandscale, 
     if details:
         assert e.value.details == details
     assert len(api.requests) == 1
+
+
+def test_holiday_boost(api: MockServer, c: Sandscale) -> None:
+    api.json("GET", "/api/v1/orgs/{}/sandscale/billing/holiday-boost", 200, {"open": True, "claimed": True, "can_claim": False, "reason": "boost_person_claimed",
+        "offer": {"plan": "pro", "extra_hours": 3000, "multiplier": 3}, "claim": {"plan": "pro", "extra_hours": 3000, "used_hours": 10.5, "left_hours": 2989.5, "active": True}})
+    st = c.account.holiday_boost()
+    assert last(api).path == f"/api/v1/orgs/{ORG}/sandscale/billing/holiday-boost"
+    assert (st["open"], st["can_claim"], st["reason"], st["offer"]["multiplier"], st["claim"]["left_hours"]) == (True, False, "boost_person_claimed", 3, 2989.5)
+
+
+def test_open_source_program(api: MockServer, c: Sandscale) -> None:
+    api.json("GET", "/api/v1/orgs/{}/sandscale/billing/open-source-program", 200, {"applications": [{"id": "a1", "repository": "acme/widget", "status": "pending"}],
+        "program": None, "guide": [{"key": "repo_age", "text": "The repository is 12 months old or more."}], "benefit_months": 6, "notice_days": 14,
+        "can_apply": False, "apply_refusal": "application_pending", "renewal": False})
+    st = c.account.open_source_program()
+    assert last(api).path == f"/api/v1/orgs/{ORG}/sandscale/billing/open-source-program"
+    assert (st["can_apply"], st["apply_refusal"], st["applications"][0]["status"], st["benefit_months"]) == (False, "application_pending", "pending", 6)
+
+
+def test_image_updating_is_a_retryable_typed_error_retried_on_create_only_with_its_key(api: MockServer, c: Sandscale) -> None:
+    api.json("POST", "/api/v1/sandbox/instances", 503, error_body("image_updating", "Sandscale is updating the builtin:node image"), {"Retry-After": "30"})
+    with pytest.raises(ImageUpdatingError) as e:
+        c.sandboxes.create()
+    assert isinstance(e.value, ServiceUnavailableError)
+    assert e.value.retryable and e.value.retry_after == 30.0 and e.value.code == "image_updating"
+    # Nothing was started (technical-issue #40) and every start carries one Idempotency-Key of its
+    # own (technical-issue #28): the SDK asks again with the same key, never starting a second box.
+    keys = [r.headers.get("idempotency-key") for r in api.requests]
+    assert len(keys) > 1 and len(set(keys)) == 1 and keys[0]

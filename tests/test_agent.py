@@ -110,11 +110,17 @@ def test_create_with_a_key_sends_it_and_retries(api: MockServer) -> None:
     assert api.requests[0].json() == {"network": "none"}
 
 
-def test_create_without_a_key_is_not_retried(api: MockServer) -> None:
+def test_create_without_a_key_gets_its_own_the_same_on_every_retry(api: MockServer) -> None:
+    # sandscale/technical-issue #28: a retried start never starts a second box.
     api.json("POST", "/api/v1/sandbox/instances", 503, {"error": {"code": "service_unavailable", "message": "retry"}})
+    c = make(api)
     with pytest.raises(ServerError):
-        make(api).sandboxes.create()
-    assert len(api.requests) == 1 and "idempotency-key" not in api.requests[0].headers
+        c.sandboxes.create()
+    keys = [r.headers.get("idempotency-key") for r in api.requests]
+    assert len(keys) > 1 and len(set(keys)) == 1 and (keys[0] or "").startswith("create-")
+    with pytest.raises(ServerError):
+        c.sandboxes.create()
+    assert api.requests[len(keys)].headers.get("idempotency-key") != keys[0]
 
 
 def test_refusal_detail_is_on_the_error(api: MockServer) -> None:

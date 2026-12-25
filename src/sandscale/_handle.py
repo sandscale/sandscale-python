@@ -9,7 +9,7 @@ from __future__ import annotations
 import base64
 from typing import TYPE_CHECKING, Any, BinaryIO, Callable, Iterable, Iterator, List, Mapping, Optional, Sequence, Union
 
-from . import _ops
+from . import _ops, _upload
 from ._transport import seg
 from ._ops import (
     CommandInfo,
@@ -21,6 +21,7 @@ from ._ops import (
     SandboxMetrics,
     WriteEntry,
 )
+from .errors import SandscaleError
 from .models import BatchResult, Fork, OutputChunk, RunEnd, RunOutput, RunResult, Sandbox
 
 if TYPE_CHECKING:
@@ -158,6 +159,60 @@ class SandboxOps:
         raw = self._t.request_raw(req.method, req.path, region=region, query=req.query, body=_ops.tar_gz(entries, dir), timeout=600.0)
         return _ops.parse_project(_json(raw), len(entries))
 
+    def upload_link(
+        self,
+        sandbox_id: str,
+        *,
+        kind: Optional[str] = None,
+        dir: Optional[str] = None,
+        path: Optional[str] = None,
+        mode: Optional[str] = None,
+        max_bytes: Optional[int] = None,
+        region: Optional[str] = None,
+    ) -> "_upload.UploadLink":
+        """A single-use upload link (5 minutes) a local tool fills with one PUT of its
+        ``content_type`` and no credential: ``kind="archive"`` (a gzip tar archive unpacked into
+        ``dir``, default /workspace/project) or ``kind="file"`` (raw bytes written to ``path``).
+        Only a person's own sign-in or an API key gets one."""
+        req = _upload.link_request(sandbox_id, kind=kind, dir=dir, path=path, mode=mode, max_bytes=max_bytes)
+        return _upload.parse_link(self._do(req, region))
+
+    def fill_upload_link(self, link: "_upload.UploadLink", data: bytes, *, region: Optional[str] = None) -> "_upload.UploadLinkResult":
+        """Fills an upload link with one PUT and no credential. 404 means the link was refused:
+        ask for a new one."""
+        raw = self._t.put_link(_upload.check_link_path(link.path), data, content_type=link.content_type, region=region, timeout=600.0)
+        return _upload.parse_result(raw, link)
+
+    def upload_folder(
+        self,
+        sandbox_id: str,
+        local_dir: str,
+        *,
+        dir: Optional[str] = None,
+        max_part_bytes: Optional[int] = None,
+        region: Optional[str] = None,
+    ) -> "_upload.UploadFolderResult":
+        """Uploads a local folder fast: gzip tar archives of at most 64 MiB, each sent to its own
+        upload link with no credential, unpacked into ``dir`` (default /workspace/project). ``.git``
+        is left out; the server applies the folder's .gitignore files and its secret file rules to
+        every part. Files above 32 MiB are left out and listed in ``too_large``."""
+        max_part = _upload.check_max_part(max_part_bytes)
+        plan = _upload.plan_folder(local_dir)
+        out = _upload.UploadFolderResult(too_large=plan.too_large, not_regular=plan.not_regular)
+        for part, files, size in _upload.pack_parts(plan, max_part):
+            for attempt in range(1, _upload.PART_ATTEMPTS + 1):
+                link = self.upload_link(sandbox_id, kind="archive", dir=dir, max_bytes=len(part), region=region)
+                try:
+                    out.parts.append(self.fill_upload_link(link, part, region=region))
+                    break
+                except SandscaleError as e:
+                    if attempt >= _upload.PART_ATTEMPTS or not _upload.retryable(e):
+                        raise
+                    self._t.sleep(0.5 * attempt)
+            out.files += files
+            out.bytes += size
+        return out
+
     def metrics(self, sandbox_id: str, *, region: Optional[str] = None) -> SandboxMetrics:
         return _ops.parse_metrics(self._do(_ops.metrics(sandbox_id), region) or {})
 
@@ -242,6 +297,9 @@ class CommandHandle:
         self._end: Optional[RunEnd] = None
         self._next: Optional[int] = None
         self._result: Optional[RunResult] = None
+        from ._services import _LiveOutput
+
+        self._live = _LiveOutput()
 
     def output(self) -> Iterator[OutputChunk]:
         """Yields the output from where this handle left off, until the command ends."""
@@ -251,23 +309,23 @@ class CommandHandle:
                 self.stderr += chunk.data
             else:
                 self.stdout += chunk.data
+            self._live.arrived(chunk.data)
             yield chunk
 
     def _done(self, end: RunEnd) -> None:
         self._end = end
+        self._live.ended()
 
     def wait(self, *, on_stdout: Optional[Callback] = None, on_stderr: Optional[Callback] = None) -> RunResult:
         """Waits for the command to end; called again, it returns the same result."""
         if self._result is not None:
             return self._result
         for chunk in self.output():
-            callback = on_stderr if chunk.stream == "stderr" else on_stdout
-            if callback is not None:
-                callback(chunk.data)
+            self._live.call(on_stderr if chunk.stream == "stderr" else on_stdout, chunk.data)
         final = self._end.raw if self._end is not None and self._end.exit_code is not None else self._s.get_run(self.run_id, region=self.region)
         from ._services import _run_result
 
-        self._result = _run_result({**final, "run_id": self.run_id}, self.stdout, self.stderr, True)
+        self._result = _run_result({**final, "run_id": self.run_id}, self.stdout, self.stderr, self._live.streamed)
         return self._result
 
     def kill(self) -> bool:
@@ -306,6 +364,14 @@ class SandboxFiles:
 
     def write_files(self, files: Sequence[Any], *, dir: str = "/workspace") -> Raw:
         return self._s.write_files(self._id, files, dir=dir, region=self._r)
+
+    def upload_link(self, **options: Any) -> "_upload.UploadLink":
+        """A single-use upload link a local tool fills with one PUT and no credential."""
+        return self._s.upload_link(self._id, region=self._r, **options)
+
+    def upload_folder(self, local_dir: str, **options: Any) -> "_upload.UploadFolderResult":
+        """Uploads a local folder through upload links (default into /workspace/project)."""
+        return self._s.upload_folder(self._id, local_dir, region=self._r, **options)
 
     def list(self, path: str, *, depth: int = 1) -> List[ListEntry]:
         return self._s.list_tree(self._id, path, depth=depth, region=self._r).entries
@@ -407,6 +473,12 @@ class SandboxGit:
         """Opens a pull request from a branch the sandbox pushed, through write mode."""
         return self._s.git_pull_request(self._id, grant_id, branch, title, body=body, base=base, region=self._r)
 
+    def publish(self, branch: str, title: str, *, grant_id: Optional[str] = None, repository: Optional[str] = None,
+                dir: Optional[str] = None, message: Optional[str] = None, body: Optional[str] = None, base: Optional[str] = None) -> Raw:
+        """Commits, pushes and opens a pull request from this sandbox in one call."""
+        return self._s.git_publish(self._id, branch, title, grant_id=grant_id, repository=repository, dir=dir, message=message,
+                                   body=body, base=base, region=self._r)
+
 
 class SandboxHandle:
     """One sandbox with its files, commands and sessions::
@@ -451,6 +523,10 @@ class SandboxHandle:
 
     def set_timeout(self, seconds: int) -> SandboxLifetime:
         return self._s.set_timeout(self.id, seconds, region=self.region)
+
+    def upload_folder(self, local_dir: str, **options: Any) -> "_upload.UploadFolderResult":
+        """Uploads a local folder through upload links; as ``files.upload_folder``."""
+        return self.files.upload_folder(local_dir, **options)
 
     def preview_url(self, port: int, **options: Any) -> str:
         return self._s.preview_url(self.id, port, region=self.region, **options)

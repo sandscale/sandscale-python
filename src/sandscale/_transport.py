@@ -41,6 +41,8 @@ _FRONT_DOOR_HOST = "api.sandscale.dev"
 #: keys; https://sandscale.dev/docs/concepts/regions).
 _REGIONAL_COMPUTE_PATHS = (
     re.compile(r"^/api/v1/sandbox/instances(/|$)"),
+    # A snapshot is listed, read and deleted in the region of the sandbox it was taken from.
+    re.compile(r"^/api/v1/sandbox/snapshots(/|$)"),
     re.compile(r"^/api/v1/orgs/[^/]+/workspaces(/|$)"),
     re.compile(r"^/api/v1/orgs/[^/]+/build/leases(/|$)"),
     re.compile(r"^/api/v1/orgs/[^/]+/build/pools/[^/]+/leases(/|$)"),
@@ -117,7 +119,7 @@ class Transport:
         self._http = http_client or httpx.Client(follow_redirects=False)
         self._regions: Optional[tuple[float, list[dict[str, Any]]]] = None
         #: The API origin of the organization's home region, learned from a ``421 wrong_region``
-        #: answer's ``region_url`` (https://sandscale.dev/docs/concepts/regions): calls that
+        #: answer's ``region_url``: calls that
         #: name no region go there from then on. None until such an answer.
         self._home: Optional[str] = None
         #: Overridable for tests.
@@ -144,7 +146,7 @@ class Transport:
     def _forward_params(self, region: Optional[str], path: str, params: Dict[str, Any]) -> None:
         """Adds ``region=<cell id>`` for a region the front door forwards, and refuses (before any
         request) a route that is served in the US only: objects, templates, policy, webhooks,
-        snapshots, traces, lab hosts, agent tasks and the rest would run there, in the wrong region."""
+        traces, lab hosts, agent tasks and the rest would run there, in the wrong region."""
         forwarded = self.forwarded_region(region)
         if forwarded is None:
             return
@@ -152,7 +154,7 @@ class Transport:
             raise RegionError(
                 0,
                 "region_unsupported",
-                f"{path} is served in the US only; region {region} applies to sandboxes, workspaces and build leases. "
+                f"{path} is served in the US only; region {region} applies to sandboxes, their snapshots, workspaces and build leases. "
                 "Omit region (or use us) for this call",
             )
         params.setdefault("region", forwarded)
@@ -251,13 +253,15 @@ class Transport:
         timeout: Optional[float] = None,
         idempotency_key: Optional[str] = None,
         approval_id: Optional[str] = None,
+        elevation: Optional[str] = None,
     ) -> Any:
         """Sends one request and returns the parsed JSON (None for an empty body).
 
         ``idempotency_key`` is sent as ``Idempotency-Key``: the server runs the write once however
         often it is sent, so a write with a key is retried like a read."""
         resp = self._call(
-            method, path, region=region, query=query, json_body=json_body, timeout=timeout, idempotency_key=idempotency_key, approval_id=approval_id
+            method, path, region=region, query=query, json_body=json_body, timeout=timeout, idempotency_key=idempotency_key, approval_id=approval_id,
+            elevation=elevation,
         )
         return resp.json() if resp.content else None
 
@@ -318,6 +322,33 @@ class Transport:
         except httpx.TransportError as e:
             raise APIConnectionError(f"GET {path} failed: {type(e).__name__}") from e
 
+    def link_origin(self, region: Optional[str]) -> str:
+        """The origin an upload link is filled at: a forwarded region (eu on api.sandscale.dev) is
+        that region's own API host, since the front door forwards a call by its credential and a
+        link's PUT carries none."""
+        if self.forwarded_region(region) is not None and region is not None:
+            return SANDSCALE_REGION_URLS[_sandscale_region(region)]
+        return self.origin_for(region)
+
+    @staticmethod
+    def link_headers(content_type: str) -> dict[str, str]:
+        """The headers of an upload link's PUT: no Authorization, no X-Org-ID."""
+        return {"Accept": "application/json", "User-Agent": f"sandscale-sdk-python/{VERSION}", "Content-Type": content_type}
+
+    def put_link(self, path: str, data: bytes, *, content_type: str, region: Optional[str] = None, timeout: Optional[float] = None) -> Any:
+        """Fills an upload link with one PUT and no credential (never retried here). The path
+        carries the token: it never appears in an error."""
+        url = f"{self.link_origin(self.region_of(region))}{path}"
+        try:
+            resp = self._http.request("PUT", url, headers=self.link_headers(content_type), content=data, timeout=timeout or self._timeout)
+        except httpx.TimeoutException:
+            raise APIConnectionError(f"PUT {redact_link_token(path)} timed out") from None
+        except httpx.TransportError as e:
+            raise APIConnectionError(f"PUT {redact_link_token(path)} failed: {type(e).__name__}") from None
+        if resp.status_code >= 400:
+            raise parse_error(resp.status_code, resp.reason_phrase, resp.text, resp.headers)
+        return resp.json() if resp.content else None
+
     def _headers(self, accept: str) -> dict[str, str]:
         headers = {
             "Authorization": self._authorization(),
@@ -338,6 +369,7 @@ class Transport:
         json_body: Any,
         timeout: Optional[float],
         idempotency_key: Optional[str] = None,
+        elevation: Optional[str] = None,
         raw_body: Any = None,
         approval_id: Optional[str] = None,
         accept: str = "application/json",
@@ -352,6 +384,9 @@ class Transport:
             headers["Idempotency-Key"] = idempotency_key
         if approval_id:
             headers["X-Keystone-Approval"] = approval_id
+        if elevation:
+            # The person's re-verification of this exact request.
+            headers["X-Keystone-Elevation"] = elevation
         content: Any = None
         if json_body is not None:
             headers["Content-Type"] = "application/json"
@@ -412,9 +447,17 @@ class Transport:
                 method, url, headers=headers, content=content, params=params, timeout=timeout or self._timeout
             )
         except httpx.TimeoutException as e:
-            raise APIConnectionError(f"{method} {urlsplit(url).path} timed out") from e
+            raise APIConnectionError(f"{method} {redact_link_token(urlsplit(url).path)} timed out") from e
         except httpx.TransportError as e:
-            raise APIConnectionError(f"{method} {urlsplit(url).path} failed: {type(e).__name__}") from e
+            raise APIConnectionError(f"{method} {redact_link_token(urlsplit(url).path)} failed: {type(e).__name__}") from e
+
+
+_LINK_TOKEN = re.compile(r"(/api/v1/sandbox/(?:upload|file)-links/)[^/?]+")
+
+
+def redact_link_token(path: str) -> str:
+    """A path with an upload or download link's token replaced, for messages: the token is a credential."""
+    return _LINK_TOKEN.sub(r"\1<token>", path)
 
 
 def _retryable(error: SandscaleError) -> bool:
